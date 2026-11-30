@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Split-sum BRDF integration table. Texel (x, y) = (NdotV, roughness) stores the scale (red)
+// and bias (green) applied to F0 when shading with the prefiltered environment map:
+//     specular_IBL = prefiltered * (F0 * scale + bias)
+// Uses geometrySmith() and fresnelSchlick() from pbr_brdf.glsl.
+#include "ibl_sampling.glsl"
+#include "pbr_brdf.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray target;
+
+layout(push_constant) uniform PushConstants {
+    uint size;
+    float pad0;
+    uint sampleCount;
+    float pad1;
+} pc;
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.size || id.y >= pc.size) return;
+    float NdotV = max((float(id.x) + 0.5) / float(pc.size), 1e-3);
+    float roughness = max((float(id.y) + 0.5) / float(pc.size), 0.045);
+
+    vec3 v = vec3(sqrt(1.0 - NdotV * NdotV), 0.0, NdotV);
+    vec3 n = vec3(0.0, 0.0, 1.0);
+    float scale = 0.0;
+    float bias = 0.0;
+    for (uint i = 0u; i < pc.sampleCount; ++i) {
+        vec3 h = sampleGgxHalfVector(hammersley(i, pc.sampleCount), n, roughness);
+        vec3 l = normalize(2.0 * dot(v, h) * h - v);
+        float NdotL = clamp(l.z, 0.0, 1.0);
+        if (NdotL <= 0.0) continue;
+        float NdotH = clamp(h.z, 0.0, 1.0);
+        float VdotH = clamp(dot(v, h), 0.0, 1.0);
+        // With samples drawn proportionally to D * NdotH, the estimator of the specular
+        // integral divided by F is G * VdotH / (NdotH * NdotV).
+        float visibility = geometrySmith(NdotV, NdotL, roughness) * VdotH / max(NdotH * NdotV, 1e-4);
+        // Splitting F = F0 + (1 - F0) * Fc into F0 * (1 - Fc) + Fc, with Fc = F(F0 = 0).
+        float fc = fresnelSchlick(vec3(0.0), VdotH).x;
+        scale += (1.0 - fc) * visibility;
+        bias += fc * visibility;
+    }
+    imageStore(target, ivec3(id.xy, 0), vec4(scale, bias, 0.0, 1.0) / vec4(vec2(float(pc.sampleCount)), 1.0, 1.0));
+}

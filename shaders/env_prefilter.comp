@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Prefiltered specular environment map for the split-sum approximation: mip m of the cube
+// holds the environment convolved with the GGX lobe of roughness m / (mipCount - 1), under
+// the usual n = v = r assumption. Uses distributionGGX() from pbr_brdf.glsl to pick the source
+// mip per sample ("filtered importance sampling").
+#include "cube_utils.glsl"
+#include "ibl_sampling.glsl"
+#include "pbr_brdf.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform samplerCube environment;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray target; // one mip level
+
+layout(push_constant) uniform PushConstants {
+    uint size;          // face size of this mip level
+    float roughness;    // perceptual roughness of this mip level
+    uint sampleCount;
+    float sourceSize;   // face size of the environment's mip 0
+    float maxLuminance; // radiance clamp: keeps the HDR's sun disc out (the directional light carries it)
+} pc;
+
+vec3 environmentRadiance(vec3 direction, float lod) {
+    vec3 radiance = textureLod(environment, direction, lod).rgb;
+    float luminance = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+    return luminance > pc.maxLuminance ? radiance * (pc.maxLuminance / luminance) : radiance;
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.size || id.y >= pc.size) return;
+    vec3 n = cubeDirection(id.z, (vec2(id.xy) + 0.5) / float(pc.size));
+    vec3 v = n;
+
+    if (pc.roughness <= 0.0) {
+        imageStore(target, ivec3(id), vec4(environmentRadiance(n, 0.0), 1.0));
+        return;
+    }
+
+    // Solid angle of one source texel, to compare with each sample's solid angle.
+    float texelSolidAngle = 4.0 * PI / (6.0 * pc.sourceSize * pc.sourceSize);
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    for (uint i = 0u; i < pc.sampleCount; ++i) {
+        vec3 h = sampleGgxHalfVector(hammersley(i, pc.sampleCount), n, pc.roughness);
+        vec3 l = normalize(2.0 * dot(v, h) * h - v);
+        float NdotL = dot(n, l);
+        if (NdotL <= 0.0) continue;
+        float NdotH = clamp(dot(n, h), 0.0, 1.0);
+        float VdotH = clamp(dot(v, h), 0.0, 1.0);
+        // Density of l: D(h) * NdotH / (4 * VdotH).
+        float pdf = distributionGGX(NdotH, pc.roughness) * NdotH / (4.0 * max(VdotH, 1e-4)) + 1e-4;
+        float sampleSolidAngle = 1.0 / (float(pc.sampleCount) * pdf);
+        float lod = 0.5 * log2(sampleSolidAngle / texelSolidAngle) + 1.0;
+        sum += environmentRadiance(l, max(lod, 0.0)) * NdotL;
+        weight += NdotL;
+    }
+    imageStore(target, ivec3(id), vec4(sum / max(weight, 1e-4), 1.0));
+}

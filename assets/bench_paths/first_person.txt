@@ -1,0 +1,30 @@
+# First-person camera path for the image-quality benchmark (--quality-path).
+# Offsets are metres along the start view's heading (forward, right, up) and degrees of yaw
+# (positive = right) / pitch, relative to the scene's start view; frames at 60 per second.
+#
+#   0 -  40  standing still (the reconstruction builds history, as a player who just stopped)
+#  40 - 160  walking forward 1.5 m (0.75 m/s)
+# 160 - 200  turning right 40 degrees while walking on
+# 200 - 206  snap turn 90 degrees to the left in 6 frames (sudden rotation, large disocclusion)
+# 206 - 230  holding the new heading
+# 230 - 290  strafing left 0.8 m
+# 290 - 362  standing still again (flicker of a still camera)
+
+key 0    0.0  0.0 0.0    0.0 0.0
+key 40   0.0  0.0 0.0    0.0 0.0
+key 160  1.5  0.0 0.0    0.0 0.0
+key 200  1.8  0.0 0.0   40.0 0.0
+key 206  1.8  0.0 0.0  -50.0 0.0
+key 230  1.8  0.0 0.0  -50.0 0.0
+key 290  1.8 -0.8 0.0  -50.0 0.0
+key 362  1.8 -0.8 0.0  -50.0 0.0
+
+check 130 walk
+check 190 turn
+check 208 snap+2
+check 218 snap+12
+check 270 strafe
+check 340 still
+
+still 300 360
+end 362

@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Catalogue stars (Yale Bright Star Catalogue, tools/sky_assets -> stars.bin) as point sources:
+// one thread per star. J2000 direction -> world (precession, sidereal rotation and latitude: the
+// celestial rows of the weather uniforms), atmospheric refraction (Saemundsson, as on the CPU),
+// transmittance through the air from the camera (the transmittance LUT: wavelength-dependent
+// extinction, mist and precipitation included), projection with the unjittered view-projection and an
+// energy-conserving 3 x 3 Gaussian splat (sigma 0.55 px) of the star's illuminance into a fixed-point
+// accumulation image (3 r32ui texels per pixel). The composite divides by the pixel's solid angle
+// (radiance), applies the clouds in front (sky view alpha) and adds it to sky pixels. Subpixel
+// positions are kept exactly, so stars do not crawl or flicker as the camera turns; the total flux
+// of each star is the same at any resolution or field of view.
+
+#include "weather_common.glsl"
+
+layout(local_size_x = 64) in;
+
+struct Star {
+    vec4 directionFlux; // xyz J2000 unit direction, w illuminance outside the atmosphere (units)
+    vec4 colour;        // rgb linear colour of luminance 1 (B-V), w unused
+};
+layout(set = 0, binding = 31, std430) readonly buffer StarBuffer { Star stars[]; };
+layout(set = 0, binding = 32, r32ui) uniform uimage2D starAccum;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+float refractionDeg(float trueAltitudeDeg) {
+    float h = max(trueAltitudeDeg, -2.0);
+    float arcmin = 1.02 / tan(radians(h + 10.3 / (h + 5.11)));
+    float fade = clamp((trueAltitudeDeg + 6.0) / 4.0, 0.0, 1.0);
+    return arcmin / 60.0 * fade * fade * (3.0 - 2.0 * fade);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= uint(weather.nightSky.z)) return;
+    Star s = stars[index];
+    vec3 e = s.directionFlux.xyz;
+    vec3 w = normalize(weather.celestial0.xyz * e.x + weather.celestial1.xyz * e.y + weather.celestial2.xyz * e.z);
+    float altitude = degrees(asin(clamp(w.y, -1.0, 1.0)));
+    float apparent = altitude + refractionDeg(altitude);
+    if (apparent < -1.0) return;
+    vec2 horizontal = w.xz / max(length(w.xz), 1e-6);
+    float ca = cos(radians(apparent));
+    w = vec3(horizontal.x * ca, sin(radians(apparent)), horizontal.y * ca);
+
+    vec3 T = transmittanceToSpace(length(planetCamera()), w.y);
+    vec3 E = s.directionFlux.w * s.colour.rgb * T;
+    if (max(E.r, max(E.g, E.b)) <= 0.0) return;
+
+    vec4 clip = weather.viewProj * vec4(w, 0.0);
+    if (clip.w <= 1e-6) return;
+    vec2 ndc = clip.xy / clip.w;
+    if (any(greaterThan(abs(ndc), vec2(1.02)))) return;
+    vec2 size = weather.resolution.xy;
+    vec2 p = (ndc * 0.5 + 0.5) * size - 0.5; // pixel-centre coordinates (pixel i is centred at i)
+    ivec2 centre = ivec2(floor(p + 0.5));
+    float weights[9];
+    float total = 0.0;
+    const float invTwoSigma2 = 1.0 / (2.0 * 0.55 * 0.55);
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 3; ++x) {
+            vec2 dd = vec2(centre + ivec2(x - 1, y - 1)) - p;
+            float wgt = exp(-dot(dd, dd) * invTwoSigma2);
+            weights[y * 3 + x] = wgt;
+            total += wgt;
+        }
+    float scale = weather.celestial1.w / max(total, 1e-6);
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 3; ++x) {
+            ivec2 q = centre + ivec2(x - 1, y - 1);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size)))) continue;
+            vec3 v = E * (weights[y * 3 + x] * scale);
+            uvec3 add = uvec3(min(v, vec3(4.0e9)));
+            if (add.r > 0u) imageAtomicAdd(starAccum, ivec2(q.x * 3, q.y), add.r);
+            if (add.g > 0u) imageAtomicAdd(starAccum, ivec2(q.x * 3 + 1, q.y), add.g);
+            if (add.b > 0u) imageAtomicAdd(starAccum, ivec2(q.x * 3 + 2, q.y), add.b);
+        }
+}

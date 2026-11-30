@@ -1,0 +1,502 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Weather composite on the final HDR image (after path tracing reconstruction or the raster scene
+// pass, before tone mapping), full resolution:
+//   sky pixels       the temporally accumulated sky view (upsampled) + the sun disc, dimmed by
+//                    the clouds in front of it
+//   geometry pixels  aerial perspective: transmittance and in-scattering of the air and fog
+//                    between the camera and the surface (8 samples; sunlit only where the cloud
+//                    shadow map and the hydrology roof test say sunlight can reach)
+//   precipitation    rain streaks / snow flakes in four depth layers, occluded by the scene and
+//                    by roofs
+//
+// The screen-space "splash" overlay (expanding bright rings painted over exposed up-facing
+// surfaces in sky colour) was a placeholder and was removed on 2026-11-15: raindrop impacts are
+// rendered where they belong, on the surfaces themselves, by the path tracer (ripples on
+// standing water and on thin water films, weather_surface.glsl).
+//
+// Rain appearance follows the photometry of falling drops (Garg & Nayar 2004/2006): a drop acts as
+// a wide-angle lens and shows the light of a large part of the environment, mostly the sky above,
+// so it is transparent and about as bright as the sky - never "blue". Motion blur over the
+// camera's exposure spreads each drop into a streak whose opacity is diameter / streak length.
+
+#include "sky_common.glsl"
+#include "weather_surface.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 19, rgba16f) uniform image2D hdrImage;
+layout(set = 0, binding = 20, r32f) uniform readonly image2D sceneDistanceImage;
+layout(set = 0, binding = 21) uniform sampler2D rasterDepth;
+layout(set = 0, binding = 24) uniform sampler2D skyRawDebug; // this frame's raw sky samples (history view)
+// Catalogue stars splatted by star_splat.comp: fixed-point illuminance per pixel, 3 texels (r, g, b) per pixel.
+layout(set = 0, binding = 32, r32ui) uniform readonly uimage2D starAccum;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+vec3 viewDirection(vec2 pixelCenter, vec2 size) {
+    vec2 ndc = pixelCenter / size * 2.0 - 1.0;
+    vec4 target = weather.invViewProj * vec4(ndc, 1.0, 1.0);
+    return normalize(target.xyz / target.w - weather.cameraPosition.xyz);
+}
+
+// The Moon: an analytic sphere of the true angular radius at its apparent topocentric direction,
+// textured with the lunar albedo pattern and normals (selenographic coordinates from the body frame:
+// libration and the axis' position angle), lit by the Sun from the Moon's position. Reflectance:
+// Lommel-Seeliger, the standard lunar approximation (mu0 / (mu0 + mu): a flat-looking full Moon, no
+// limb darkening), scaled so the disc delivers exactly the illuminance of Allen's phase law
+// (WeatherSystem: moonIrradiance, 1 / disc integral in .w) - the strong phase dependence and the
+// opposition surge come from that law. Earthshine: the night side lit from the Earth's direction.
+// Returns radiance outside the atmosphere; coverage = antialiased disc coverage of the pixel.
+vec3 moonDiscRadiance(vec3 d, float pixelAngle, out float coverage) {
+    coverage = 0.0;
+    vec3 m = weather.moonDirection.xyz;
+    float rad = weather.moonDirection.w;
+    float cosA = clamp(dot(d, m), -1.0, 1.0);
+    float ang = acos(cosA);
+    if (rad <= 0.0 || ang > rad + pixelAngle) return vec3(0.0);
+    coverage = 1.0 - smoothstep(rad - 0.5 * pixelAngle, rad + 0.5 * pixelAngle, ang);
+    float sr = sin(rad);
+    float t = cosA - sqrt(max(sr * sr - (1.0 - cosA * cosA), 0.0));
+    vec3 n = normalize(d * t - m);
+    float lon = atan(dot(n, weather.moonAxisY.xyz), dot(n, weather.moonAxisX.xyz));
+    float lat = asin(clamp(dot(n, weather.moonAxisZ.xyz), -1.0, 1.0));
+    vec2 uv = vec2(0.5 + lon / (2.0 * W_PI), 0.5 - lat / W_PI);
+    // Texture footprint: ~2048 texels around the lunar circumference.
+    float texelsPerPixel = 2048.0 / (2.0 * W_PI) * pixelAngle / max(rad, 1e-6);
+    float lod = log2(max(texelsPerPixel, 1.0));
+    vec3 albedo = textureLod(moonAlbedoMap, uv, lod).rgb;
+    vec3 local = textureLod(moonNormalMap, uv, lod).xyz;
+    vec3 eastDir = cross(weather.moonAxisZ.xyz, n);
+    eastDir = length(eastDir) > 1e-4 ? normalize(eastDir) : weather.moonAxisY.xyz;
+    vec3 northDir = cross(n, eastDir);
+    vec3 ns = normalize(local.x * eastDir + local.y * northDir + local.z * n);
+    vec3 s = weather.sunFromMoon.xyz;
+    float mu = max(dot(ns, -d), 1e-3);
+    // The terminator follows the sphere (relief only modulates within the lit side).
+    float mu0 = max(dot(ns, s), 0.0) * smoothstep(-0.01, 0.02, dot(n, s));
+    float lommelSeeliger = mu0 / (mu0 + mu);
+    float moonLum = max(dot(weather.moonIrradiance.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-30);
+    vec3 radiance = weather.moonIrradiance.rgb * albedo * (lommelSeeliger * weather.moonIrradiance.w);
+    // Earthlit side: lit from the observer's direction, LS shape 1/2 normalised over the disc -> the
+    // disc-average radiance of the earthlit Moon (WeatherSystem::earthshineRadiance) times the albedo.
+    radiance += (weather.moonIrradiance.rgb / moonLum) * albedo * weather.moonAxisX.w;
+    return radiance;
+}
+
+// Distance (scene units) from the camera to the surface at a pixel, or -1 for the sky.
+float sceneDistance(ivec2 pixel, vec2 size) {
+    pixel = clamp(pixel, ivec2(0), ivec2(size) - 1);
+    if ((weather.flags.x & WEATHER_FLAG_RASTER_DEPTH) != 0u) {
+        float depth = texelFetch(rasterDepth, pixel, 0).r;
+        if (depth >= 1.0) return -1.0;
+        vec2 ndc = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
+        vec4 world = weather.invViewProj * vec4(ndc, depth, 1.0);
+        return length(world.xyz / world.w - weather.cameraPosition.xyz);
+    }
+    return imageLoad(sceneDistanceImage, pixel).r;
+}
+
+// Air and fog between the camera and a surface 'distance' metres away along d.
+void aerialPerspective(vec3 d, float pathLength, float jitter, out vec3 inscatter, out vec3 transmittance) {
+    inscatter = vec3(0.0);
+    transmittance = vec3(1.0);
+    vec3 o = planetCamera();
+    float nu = dot(d, weather.sunDirection.xyz);
+    vec3 hazeAmbient = skyAverageRadiance();
+    const int kSteps = 8;
+    float ws = weather.cameraPosition.w;
+    for (int i = 0; i < kSteps; ++i) {
+        float t0 = pathLength * (float(i) / float(kSteps));
+        float t1 = pathLength * (float(i + 1) / float(kSteps));
+        float t = mix(t0, t1, jitter);
+        float dt = t1 - t0;
+        vec3 p = o + d * t;
+        AirSample a = airAt(length(p) - kPlanetRadius);
+        // Under a roof: no direct sun / moonlight, little sky light.
+        bool outdoors = hydroOpenSky(weather.cameraPosition.xyz + d * (t * ws));
+        vec3 S = airInscatterAll(a, p, d, outdoors ? cloudLightVisibility(p, 0) : 0.0, outdoors ? cloudLightVisibility(p, 1) : 0.0,
+                                 hazeAmbient * (outdoors ? 1.0 : 0.25));
+        vec3 Tstep = exp(-a.extinction * dt);
+        inscatter += transmittance * (S - S * Tstep) / max(a.extinction, vec3(1e-9));
+        transmittance *= Tstep;
+    }
+}
+
+// Light a raindrop or snowflake receives at a point: direct sun (cloud shadowed) and the sky.
+vec3 particleIrradiance(vec3 pMetresPlanet, bool outdoors) {
+    float visibility = outdoors ? cloudSunVisibility(pMetresPlanet) : 0.0;
+    vec3 moon = outdoors ? celestialLightAt(pMetresPlanet, 1) * cloudLightVisibility(pMetresPlanet, 1) : vec3(0.0);
+    return weather.groundIrradiance.rgb * visibility + moon + skyIrradianceDown();
+}
+
+// One layer of rain or snow on a cylinder of radius 'radius' metres around the camera.
+// Returns premultiplied colour (rgb) and opacity (a).
+vec4 precipitationLayer(vec3 d, float maxDistanceMetres, float radius, int layer, float pixelAngle, bool snow) {
+    float horizontal = length(d.xz);
+    if (horizontal < 0.05) return vec4(0.0);
+    float t = radius / horizontal;
+    if (maxDistanceMetres >= 0.0 && t > maxDistanceMetres) return vec4(0.0); // behind the scene surface
+    float ws = weather.cameraPosition.w;
+    vec3 camMetres = weather.cameraPosition.xyz / ws;
+    vec3 P = camMetres + d * t;              // metres, world frame
+    float time = weather.wind.w;
+    float phi = atan(d.x, d.z);
+    float u = phi * radius;                  // arc length along the cylinder
+    float v = P.y;
+    vec2 tangent = vec2(cos(phi), -sin(phi));
+    float windTangential = dot(weather.wind.xy, tangent);
+
+    float intensity = snow ? weather.precipitation.y : wSaturate(weather.precipitation.x / 30.0);
+    float cellU = snow ? 0.16 + 0.1 * float(layer) : 0.07 + 0.045 * float(layer);
+    float cellV = snow ? cellU * 1.4 : cellU * 9.0;
+
+    // Columns fall at their own speed (drop size), slanted by the wind.
+    float slantGuess = windTangential / (snow ? 1.0 : 7.0);
+    float uSlant = u - v * slantGuess;
+    ivec2 column = ivec2(int(floor(uSlant / cellU)), layer * 7919);
+    vec4 hc = wHash42(column);
+    float diameter = snow ? mix(0.004, 0.009, hc.x) : mix(0.0007, 0.0035, hc.x * hc.x); // metres
+    float fallSpeed = snow ? mix(0.7, 1.4, hc.y) : 9.65 - 10.3 * exp(-0.6 * diameter * 1000.0); // Atlas et al. 1973
+    float slant = windTangential / fallSpeed;
+    uSlant = u - v * slant;
+    if (snow) uSlant += 0.04 * sin(time * (1.5 + hc.z) + hc.w * 6.28) * (1.0 + float(layer));
+    column = ivec2(int(floor(uSlant / cellU)), layer * 7919);
+    float vf = v + fallSpeed * time + hc.z * 37.0;
+    ivec2 cell = ivec2(column.x, int(floor(vf / cellV)));
+    vec4 h = wHash42(cell + ivec2(layer * 131, 17));
+    // Rain: dense spawning; light rain only shows a few drops.
+    if (h.x > mix(0.05, 0.85, sqrt(intensity))) return vec4(0.0);
+
+    float du = (fract(uSlant / cellU) - (0.2 + 0.6 * h.y)) * cellU;   // metres
+    float dv = (fract(vf / cellV) - h.z * 0.6) * cellV;               // metres along the fall line
+    float exposure = max(weather.hydroGrid2.z, 1e-3);
+    float streak = max(sqrt(fallSpeed * fallSpeed + windTangential * windTangential) * exposure, diameter);
+    float along = clamp(dv, 0.0, streak);
+    float distanceAlong = dv - along;
+    float footprint = max(t * pixelAngle, 1e-5);
+    float width = max(diameter, footprint);
+    float lateral = abs(du);
+    float shape = (1.0 - smoothstep(0.5 * width, width, lateral)) * (1.0 - smoothstep(0.0, width, abs(distanceAlong)));
+    if (shape <= 0.0) return vec4(0.0);
+
+    // Roof test: no drops under cover.
+    vec3 pScene = P * ws;
+    bool outdoors = rainReaches(pScene);
+    if (!outdoors) return vec4(0.0);
+
+    vec3 pPlanet = planetCamera() + d * t;
+    vec3 E = particleIrradiance(pPlanet, outdoors);
+    float alpha;
+    vec3 colour;
+    if (snow) {
+        // Opaque, diffusely reflecting flakes (albedo 0.85), slightly blurred by motion.
+        float coverage = min(diameter / width, 1.0);
+        alpha = shape * coverage * coverage * min(diameter / streak, 1.0) * 1.5;
+        colour = E * (0.85 / W_PI);
+    } else {
+        // Transparent drops: about the sky's brightness, plus a forward-scattered sun glint.
+        float coverage = min(diameter / width, 1.0) * min(diameter / streak, 1.0);
+        alpha = shape * coverage * max(weather.hydroGrid2.y, 0.0);
+        float nu = dot(d, weather.sunDirection.xyz);
+        colour = skyIrradianceDown() * (0.9 / W_PI) + weather.groundIrradiance.rgb * cloudSunVisibility(pPlanet) * phaseHg(nu, 0.75) * 0.08 +
+                 celestialLightAt(pPlanet, 1) * cloudLightVisibility(pPlanet, 1) * phaseHg(dot(d, weather.moonDirection.xyz), 0.75) * 0.08;
+    }
+    alpha = wSaturate(alpha);
+    return vec4(colour * alpha, alpha);
+}
+
+// Water dripping from the edges of covers (roof eaves, awnings, balconies, sills more than 0.5 m
+// above the ground): the hydrology records where water falls off an edge and lands (drip rate,
+// mm/s, in the top-layer texel of the receiving cell). The view ray is walked through the grid
+// cells within 12 m (bounded: at most 64 cells); a cell with drips holds up to three drop columns
+// at hashed positions, falling freely from the edge height (the highest neighbouring surface) to
+// the ground. Drops are released periodically (more often where more water falls) and are drawn
+// motion blurred over the exposure time like the rain streaks: large drops (~4 mm), transparent,
+// about as bright as the sky. Returns premultiplied colour and opacity.
+vec4 dripsAlongRay(vec3 d, float maxDistanceMetres, float pixelAngle) {
+    vec4 result = vec4(0.0);
+    if (!hydroValid()) return result;
+    vec2 dir = d.xz;
+    float horizontal = length(dir);
+    if (horizontal < 1e-3) return result;
+    float ws = weather.cameraPosition.w;
+    vec3 o = weather.cameraPosition.xyz;
+    float range = (maxDistanceMetres >= 0.0 ? min(maxDistanceMetres, 12.0) : 12.0) * ws; // along d, scene units
+    float cell = weather.hydroGrid.z;
+    vec2 g = (o.xz - weather.hydroGrid.xy) / cell;
+    ivec2 c = ivec2(floor(g));
+    ivec2 stepDir = ivec2(dir.x > 0.0 ? 1 : -1, dir.y > 0.0 ? 1 : -1);
+    vec2 invDir = 1.0 / max(abs(dir), vec2(1e-6));
+    vec2 tDelta = cell * invDir;
+    vec2 boundary = vec2(dir.x > 0.0 ? float(c.x + 1) : float(c.x), dir.y > 0.0 ? float(c.y + 1) : float(c.y));
+    vec2 tNext = abs(boundary - g) * cell * invDir;
+    float t = 0.0;
+    float exposure = max(weather.hydroGrid2.z, 1e-3);
+    float time = weather.wind.w;
+    for (int i = 0; i < 64 && t < range && result.a < 0.95; ++i) {
+        if (hydroInside(c)) {
+            uvec4 texel = hydroTexel(c);
+            float dripMm = unpackHalf2x16(texel.y).y;
+            if (dripMm > 0.002) {
+                float ground = uintBitsToFloat(texel.x);
+                float source = ground;
+                for (int k = 0; k < 4; ++k) {
+                    ivec2 o4 = ivec2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0));
+                    if (hydroInside(c + o4)) source = max(source, uintBitsToFloat(hydroTexel(c + o4).x));
+                }
+                if (source - ground > 0.5 * ws) {
+                    for (int k = 0; k < 3; ++k) {
+                        vec4 h = wHash42(c * 3 + ivec2(k, 7));
+                        if (h.w > wSaturate(dripMm / 0.3) + 0.15) continue; // fewer columns where little water falls
+                        vec2 column = weather.hydroGrid.xy + (vec2(c) + 0.15 + 0.7 * h.xy) * cell;
+                        // Closest approach of the view ray to the vertical line through the column.
+                        vec2 rel = column - o.xz;
+                        float tc = dot(rel, dir) / (horizontal * horizontal);
+                        if (tc <= 0.0 || tc > range) continue;
+                        float lateral = length(rel - dir * tc) / ws; // metres
+                        float distanceMetres = tc / ws;
+                        float diameter = 0.004;
+                        float width = max(diameter, max(distanceMetres * pixelAngle, 1e-4));
+                        if (lateral > width) continue;
+                        float y = o.y + d.y * tc;
+                        if (y < ground || y > source) continue;
+                        float fall = (source - y) / ws;            // metres below the edge
+                        float fallTime = sqrt(2.0 * fall / 9.81);
+                        float speed = 9.81 * fallTime;
+                        // A drop passed this height within the last exposure time?
+                        float period = mix(0.25, 1.2, h.z) / clamp(dripMm / 0.2, 0.3, 3.0);
+                        float since = fract((time - fallTime) / period + h.x * 7.0) * period;
+                        if (since > exposure) continue;
+                        float streak = max(speed * exposure, diameter);
+                        float shape = 1.0 - smoothstep(0.5 * width, width, lateral);
+                        float alpha = wSaturate(shape * min(diameter / width, 1.0) * min(diameter / streak, 1.0) * max(weather.hydroGrid2.y, 0.0));
+                        float nu = dot(d, weather.sunDirection.xyz);
+                        vec3 colour = skyIrradianceDown() * (0.9 / W_PI) + weather.groundIrradiance.rgb * regionalSunVisibility() * phaseHg(nu, 0.75) * 0.08;
+                        result += (1.0 - result.a) * vec4(colour * alpha, alpha);
+                    }
+                }
+            }
+        }
+        if (tNext.x < tNext.y) {
+            t = tNext.x / horizontal;
+            tNext.x += tDelta.x;
+            c.x += stepDir.x;
+        } else {
+            t = tNext.y / horizontal;
+            tNext.y += tDelta.y;
+            c.y += stepDir.y;
+        }
+    }
+    return result;
+}
+
+// Surface normal at a pixel from the neighbouring pixels' distances (diagnostic views).
+vec3 sceneNormal(ivec2 pixel, vec2 size, vec3 position, vec3 d) {
+    float dx = sceneDistance(pixel + ivec2(1, 0), size);
+    float dy = sceneDistance(pixel + ivec2(0, 1), size);
+    if (!(dx > 0.0 && dy > 0.0)) return -d;
+    vec3 px = weather.cameraPosition.xyz + viewDirection(vec2(pixel) + vec2(1.5, 0.5), size) * dx;
+    vec3 py = weather.cameraPosition.xyz + viewDirection(vec2(pixel) + vec2(0.5, 1.5), size) * dy;
+    vec3 n = cross(py - position, px - position);
+    float len = length(n);
+    if (!(len > 1e-12)) return -d;
+    n /= len;
+    return dot(n, d) > 0.0 ? -n : n;
+}
+
+// Diagnostic views (WEATHER_DEBUG_*): replace the pixel by the quantity being inspected.
+vec3 weatherDebugColour(uint mode, ivec2 pixel, vec2 size, vec3 d, bool sky, float distanceScene, vec3 colour, vec3 inscatter,
+                        vec3 airTransmittance) {
+    float ws = weather.cameraPosition.w;
+    // Night-sky diagnostics are produced where the quantity is computed (sky view / main): the scene is
+    // dimmed. Direct / indirect: the rasterizer's weather shading already split the light.
+    if (mode == WEATHER_DEBUG_STARS || mode == WEATHER_DEBUG_MILKY_WAY || mode == WEATHER_DEBUG_MOON || mode == WEATHER_DEBUG_SKYGLOW)
+        return sky ? colour : (mode == WEATHER_DEBUG_SKYGLOW ? inscatter : colour * 0.1);
+    if (mode == WEATHER_DEBUG_DIRECT || mode == WEATHER_DEBUG_INDIRECT) return sky ? colour * 0.25 : colour;
+    if (mode == WEATHER_DEBUG_SUN_TRANSMITTANCE) {
+        // Cloud transmittance of the sun's beam (heat: black 0 .. white 1). Geometry: at the
+        // surface (cloud shadow map + statistical far field); sky: below the cloud base where the
+        // view ray reaches it.
+        vec3 o = planetCamera();
+        float visibility;
+        if (sky) {
+            vec2 hit = raySphere(o, d, kPlanetRadius + weather.cloudLayer.x);
+            float t = hit.y > 0.0 ? min(hit.y, 60000.0) : 0.0;
+            visibility = cloudSunVisibility(o + d * max(t - 1.0, 0.0));
+        } else {
+            visibility = cloudSunVisibility(o + d * (distanceScene / ws));
+        }
+        return weatherHeat(visibility) * (sky ? 0.6 : 1.0) * weather.fog.w;
+    }
+    if (mode == WEATHER_DEBUG_EXTINCTION) {
+        // 1 - transmittance of the air (molecules, aerosols, mist, rain, snow) along the view ray:
+        // to the surface for geometry, over the first 20 km for the sky.
+        vec3 T = airTransmittance;
+        if (sky) {
+            vec3 o = planetCamera();
+            T = vec3(1.0);
+            for (int i = 0; i < 16; ++i) {
+                float t0 = 20000.0 * float(i) / 16.0, t1 = 20000.0 * float(i + 1) / 16.0;
+                T *= exp(-airAt(length(o + d * (0.5 * (t0 + t1))) - kPlanetRadius).extinction * (t1 - t0));
+            }
+        }
+        return weatherHeat(1.0 - dot(T, vec3(0.2126, 0.7152, 0.0722))) * weather.fog.w;
+    }
+    if (mode == WEATHER_DEBUG_CLOUD_DEPTH) {
+        if (!sky) return colour * 0.25;
+        // Cloud optical depth along the view ray, log scale: tau 0 black .. ~300 white.
+        float cloudT = max(textureLod(skyViewCurrent, (vec2(pixel) + 0.5) / size, 0.0).a, 1e-6);
+        return weatherHeat(log(1.0 - log(cloudT)) / log(300.0)) * weather.fog.w;
+    }
+    if (mode == WEATHER_DEBUG_CLOUD_COVERAGE || mode == WEATHER_DEBUG_HISTORY) {
+        if (!sky) return colour * 0.25; // dimmed scene
+        if (mode == WEATHER_DEBUG_CLOUD_COVERAGE) {
+            // Weather maps where the view ray crosses the middle of the cloud layer: presence as
+            // brightness, the local cloud type as hue (blue stratus, green stratocumulus, yellow
+            // cumulus, red cumulonimbus), column depth as saturation.
+            vec3 o = planetCamera();
+            float mid = 0.5 * (weather.cloudLayer.x + weather.cloudLayer.y);
+            vec2 hit = raySphere(o, d, kPlanetRadius + mid);
+            float t = hit.y;
+            if (!(t > 0.0)) return vec3(0.0);
+            vec2 q = cloudSpace(o + d * t);
+            vec4 wm = sampleWeatherMap(q);
+            vec4 wb = textureLod(weatherMap2, weatherMapUv(q), 0.0);
+            vec3 hue = wb.g < 0.2 ? vec3(0.2, 0.4, 1.0) : wb.g < 0.45 ? vec3(0.2, 1.0, 0.3) : wb.g < 0.75 ? vec3(1.0, 0.9, 0.2) : vec3(1.0, 0.25, 0.15);
+            float depth = wSaturate((wm.g - wb.r) * 2.0);
+            return mix(vec3(0.03), mix(vec3(0.8), hue, 0.3 + 0.7 * depth), wSaturate(wm.r)) * weather.fog.w;
+        }
+        // History: green = marched this frame (brighter = larger temporal correction), blue =
+        // filled from the reprojected history, black = no sky.
+        vec2 uv = (vec2(pixel) + 0.5) / size;
+        ivec2 halfPixel = ivec2(uv * vec2(textureSize(skyRawDebug, 0)));
+        vec4 raw = texelFetch(skyRawDebug, halfPixel, 0);
+        vec4 resolved = textureLod(skyViewCurrent, uv, 0.0);
+        if (raw.a < -1.5) return vec3(0.05, 0.15, 0.8) * weather.fog.w;
+        if (raw.a < 0.0) return vec3(0.0);
+        float lr = dot(raw.rgb, vec3(0.2126, 0.7152, 0.0722)), lv = dot(resolved.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float correction = abs(lr - lv) / max(lv, 1e-6);
+        return mix(vec3(0.0, 0.5, 0.0), vec3(1.0, 1.0, 0.2), wSaturate(correction * 5.0)) * weather.fog.w;
+    }
+    if (mode == WEATHER_DEBUG_MARCH_STEPS) return sky ? colour : colour * 0.25;
+    if (mode == WEATHER_DEBUG_VOLUMETRIC) return sky ? colour : inscatter * 4.0;
+    if (sky) return colour * 0.25;
+    vec3 position = weather.cameraPosition.xyz + d * distanceScene;
+    vec3 n = sceneNormal(pixel, size, position, d);
+    HydroSample h = sampleHydrology(position, n);
+    vec3 result = vec3(0.0);
+    if (mode == WEATHER_DEBUG_RAIN_EXPOSURE) {
+        // Green: rain reaches; cyan: sheltered ground that wind-driven rain reaches; blue:
+        // sheltered ground; red: covered and on no modelled surface (stays dry).
+        if (h.sheltered) result = h.exposed ? vec3(0.1, 0.9, 0.9) : vec3(0.1, 0.2, 1.0);
+        else if (h.exposed) result = vec3(0.1, 0.9, 0.1);
+        else result = vec3(0.9, 0.1, 0.1);
+    } else if (mode == WEATHER_DEBUG_WETNESS) {
+        float wallWet = 0.0, above;
+        if (n.y < 0.5) wallFoot(position, n, wallWet, above);
+        float wet = n.y >= 0.5 ? (h.onLayer ? h.wetness : 0.0) : max(h.exposed ? h.wetness : 0.0, wallWet * (1.0 - smoothstep(0.05, 0.35, above)));
+        result = weatherHeat(wet);
+        if (n.y >= 0.5 && h.water > 0.001) result = mix(result, vec3(0.1, 0.3, 1.0), wSaturate(h.water * 200.0));
+    } else if (mode == WEATHER_DEBUG_RUNOFF) {
+        if (n.y >= 0.5) {
+            // Flow direction as hue, speed as brightness (0.5 m/s = full).
+            float speed = length(h.flow);
+            float angle = atan(h.flow.y, h.flow.x) / (2.0 * W_PI) + 0.5;
+            vec3 hue = clamp(abs(fract(angle + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+            result = hue * wSaturate(speed * 2.0) + vec3(0.04);
+        } else {
+            vec3 tilt;
+            float r = wallRunoff(position, n, h, tilt);
+            result = mix(vec3(0.04), vec3(0.2, 0.9, 1.0), r);
+        }
+    } else if (mode == WEATHER_DEBUG_DRIPS) {
+        result = h.drip > 0.0005 ? weatherHeat(h.drip / 0.5) : vec3(0.04);
+    }
+    // Shaded by the surface orientation so the geometry stays readable.
+    return result * (0.55 + 0.45 * abs(n.y)) * weather.fog.w;
+}
+
+void main() {
+    ivec2 size = imageSize(hdrImage);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 fsize = vec2(size);
+    vec3 d = viewDirection(vec2(pixel) + 0.5, fsize);
+    float ws = weather.cameraPosition.w;
+    float distanceScene = sceneDistance(pixel, fsize);
+    bool sky = distanceScene < 0.0;
+    vec4 colour = imageLoad(hdrImage, pixel);
+    float jitter = wNoise(vec2(pixel), float(push.frame));
+
+    if (sky) {
+        vec2 uv = (vec2(pixel) + 0.5) / fsize;
+        vec4 skyView = textureLod(skyViewCurrent, uv, 0.0);
+        vec3 radiance = skyView.rgb;
+        float pixelAngleSky = length(viewDirection(vec2(pixel) + vec2(0.5, 1.5), fsize) - d);
+        // The Moon (analytic disc) and the catalogue stars, behind the clouds (sky view alpha) and the
+        // air (transmittance LUT along the view ray, incl. mist and precipitation).
+        float moonCoverage;
+        vec3 moon = moonDiscRadiance(d, pixelAngleSky, moonCoverage);
+        vec3 viewT = transmittanceToSpace(length(planetCamera()), d.y);
+        vec3 dx = viewDirection(vec2(pixel) + vec2(1.5, 0.5), fsize) - d, dy = viewDirection(vec2(pixel) + vec2(0.5, 1.5), fsize) - d;
+        float pixelSolidAngle = max(length(cross(dx, dy)), 1e-14);
+        uvec3 acc = uvec3(imageLoad(starAccum, ivec2(pixel.x * 3, pixel.y)).r, imageLoad(starAccum, ivec2(pixel.x * 3 + 1, pixel.y)).r,
+                          imageLoad(starAccum, ivec2(pixel.x * 3 + 2, pixel.y)).r);
+        vec3 stars = vec3(acc) / max(weather.celestial1.w, 1.0) / pixelSolidAngle; // transmittance applied by the splat
+        vec3 moonSeen = moon * viewT * moonCoverage * skyView.a;
+        vec3 starsSeen = stars * skyView.a * (1.0 - moonCoverage);
+        if (weather.flags.w == WEATHER_DEBUG_STARS) radiance = starsSeen;
+        else if (weather.flags.w == WEATHER_DEBUG_MOON) radiance = moonSeen;
+        else if (weather.flags.w != WEATHER_DEBUG_MILKY_WAY && weather.flags.w != WEATHER_DEBUG_SKYGLOW) radiance += moonSeen + starsSeen;
+        // Sun disc with limb darkening, dimmed by the clouds in front of it.
+        float sunRadius = max(weather.sunDirection.w, 1e-4);
+        float angle = acos(clamp(dot(d, weather.sunDirection.xyz), -1.0, 1.0));
+        float pixelAngle = length(viewDirection(vec2(pixel) + vec2(0.5, 1.5), fsize) - d);
+        if (angle < sunRadius + pixelAngle && weather.flags.w < WEATHER_DEBUG_STARS) {
+            float edge = 1.0 - smoothstep(sunRadius - pixelAngle * 0.5, sunRadius + pixelAngle * 0.5, angle);
+            float mu = sqrt(max(1.0 - (angle / sunRadius) * (angle / sunRadius), 0.0));
+            float limb = (1.0 - 0.6 * (1.0 - mu)) / 0.8;
+            float solidAngle = 2.0 * W_PI * (1.0 - cos(sunRadius));
+            radiance += weather.groundIrradiance.rgb / solidAngle * limb * edge * skyView.a;
+        }
+        colour.rgb = radiance * weather.nightSky.w;
+    }
+    // The HDR image is pre-exposed (x P = weather.nightSky.w, render_settings.h preExposureScale): all
+    // radiance added here is multiplied by P.
+    float preExposure = weather.nightSky.w;
+    vec3 inscatter = vec3(0.0);
+    vec3 airTransmittance = vec3(1.0);
+    if (!sky) {
+        aerialPerspective(d, distanceScene / ws, jitter, inscatter, airTransmittance);
+        inscatter *= preExposure;
+        colour.rgb = colour.rgb * airTransmittance + inscatter;
+    }
+
+    // --- precipitation -------------------------------------------------------------------------
+    if ((weather.flags.x & WEATHER_FLAG_PRECIPITATION) != 0u) {
+        bool snow = weather.precipitation.y > weather.precipitation.x * 0.05;
+        float maxMetres = sky ? -1.0 : distanceScene / ws;
+        float pixelAngle = length(viewDirection(vec2(pixel) + vec2(0.5, 1.5), fsize) - d);
+        // Falling drops / flakes, far layers first.
+        for (int layer = 3; layer >= 0; --layer) {
+            float radius = 1.4 * pow(2.15, float(layer));
+            vec4 p = precipitationLayer(d, maxMetres, radius, layer, pixelAngle, snow);
+            colour.rgb = colour.rgb * (1.0 - p.a) + p.rgb * preExposure;
+        }
+        // Drips from the edges of covers (rain only).
+        if (!snow) {
+            vec4 drips = dripsAlongRay(d, maxMetres, pixelAngle);
+            colour.rgb = colour.rgb * (1.0 - drips.a) + drips.rgb * preExposure;
+        }
+    }
+    if (weather.flags.w != WEATHER_DEBUG_NONE)
+        colour.rgb = weatherDebugColour(weather.flags.w, pixel, fsize, d, sky, distanceScene, colour.rgb, inscatter, airTransmittance);
+    if (any(isnan(colour))) colour = vec4(0.0, 0.0, 0.0, 1.0);
+    imageStore(hdrImage, pixel, colour);
+}

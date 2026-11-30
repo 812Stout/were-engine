@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Numerical validation of pbr_brdf.glsl, executed on the GPU so that it tests exactly the code
+// the renderer shades with. Writes raw measurements; brdf_validation.cpp judges them.
+//
+// Per roughness (6 values, 8 floats each):
+//   0 integral of D(h) (n.h) over the hemisphere                      (expect 1)
+//   1 max directional albedo of the specular lobe with F0 = 1         (expect <= 1)
+//   2 min of the same                                                  (expect > 0)
+//   3 max directional albedo of specular + diffuse, white dielectric  (expect <= 1)
+//   4 max G, 5 min G over a grid of angles                             (expect within [0, 1])
+//   6 max |G(v,l) - G(l,v)|                                            (expect 0)
+//   7 number of non-finite values produced over the grid               (expect 0)
+// Globals (from index 48):
+//   48 F(0.04, 1), 49 F(0.04, 0), 50 monotonicity violations of F, 51 k_d for a metal,
+//   52 k_d for F = 0 dielectric, 53 non-finite count at extreme inputs,
+//   54 G at normal incidence with the smallest roughness, 55 samples per estimate
+#include "ibl_sampling.glsl"
+#include "pbr_brdf.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Results {
+    float results[64];
+};
+
+const float ROUGHNESS[6] = float[6](0.045, 0.1, 0.25, 0.5, 0.75, 1.0);
+const float COSINES[5] = float[5](0.1, 0.3, 0.6, 0.9, 1.0);
+const uint SAMPLES = 4096u;
+
+float bad(float v) { return (isnan(v) || isinf(v)) ? 1.0 : 0.0; }
+float bad(vec3 v) { return bad(v.x) + bad(v.y) + bad(v.z); }
+
+void main() {
+    for (int r = 0; r < 6; ++r) {
+        float roughness = ROUGHNESS[r];
+
+        // --- 0: normalization of D. With x = 1 - (n.h)^2 the integral is pi * int_0^1 D dx;
+        //        x is sampled logarithmically because the lobe is extremely narrow when smooth.
+        const int steps = 8192;
+        float lnMin = log(1e-13);
+        float dLn = -lnMin / float(steps);
+        float integral = 0.0;
+        for (int i = 0; i < steps; ++i) {
+            float x = exp(lnMin + (float(i) + 0.5) * dLn);
+            float NdotH = sqrt(max(1.0 - x, 0.0));
+            integral += PI * distributionGGX(NdotH, roughness) * x * dLn;
+        }
+        results[r * 8 + 0] = integral;
+
+        // --- 1-3: directional albedo by importance sampling (energy conservation).
+        float maxSpec = 0.0, minSpec = 1e9, maxTotal = 0.0;
+        for (int c = 0; c < 5; ++c) {
+            float NdotV = COSINES[c];
+            vec3 n = vec3(0.0, 0.0, 1.0);
+            vec3 v = vec3(sqrt(max(1.0 - NdotV * NdotV, 0.0)), 0.0, NdotV);
+            float spec = 0.0;      // F0 = 1
+            float specDiel = 0.0;  // F0 = 0.04
+            float diffuse = 0.0;   // white base colour, metallic = 0
+            for (uint i = 0u; i < SAMPLES; ++i) {
+                vec2 xi = hammersley(i, SAMPLES);
+                // Specular: half vectors distributed as D (n.h); pdf(l) = D (n.h) / (4 v.h).
+                vec3 h = sampleGgxHalfVector(xi, n, roughness);
+                vec3 l = normalize(2.0 * dot(v, h) * h - v);
+                float NdotL = l.z;
+                float NdotH = clamp(h.z, 0.0, 1.0);
+                float VdotH = clamp(dot(v, h), 0.0, 1.0);
+                if (NdotL > 0.0 && VdotH > 0.0) {
+                    float pdf = distributionGGX(NdotH, roughness) * NdotH / (4.0 * VdotH);
+                    if (pdf > 0.0) {
+                        spec += cookTorranceSpecular(NdotV, NdotL, NdotH, vec3(1.0), roughness).x * NdotL / pdf;
+                        vec3 F = fresnelSchlick(vec3(0.04), VdotH);
+                        specDiel += cookTorranceSpecular(NdotV, NdotL, NdotH, F, roughness).x * NdotL / pdf;
+                    }
+                }
+                // Diffuse: cosine-distributed directions; (k_d / pi) cos / (cos / pi) = k_d.
+                float phi = 2.0 * PI * xi.x;
+                float sinT = sqrt(xi.y);
+                vec3 ld = vec3(cos(phi) * sinT, sin(phi) * sinT, sqrt(max(1.0 - xi.y, 0.0)));
+                // The coupling every caller uses: Fresnel loss on the way in and on the way out.
+                diffuse += diffuseEnergyConservation(diffuseFresnel(vec3(0.04), NdotV, ld.z), 0.0).x;
+            }
+            spec /= float(SAMPLES);
+            specDiel /= float(SAMPLES);
+            diffuse /= float(SAMPLES);
+            maxSpec = max(maxSpec, spec);
+            minSpec = min(minSpec, spec);
+            maxTotal = max(maxTotal, specDiel + diffuse);
+        }
+        results[r * 8 + 1] = maxSpec;
+        results[r * 8 + 2] = minSpec;
+        results[r * 8 + 3] = maxTotal;
+
+        // --- 4-7: G over a grid of angles, including exactly 0 and 1.
+        float maxG = -1e9, minG = 1e9, asymmetry = 0.0, nonFinite = 0.0;
+        for (int a = 0; a <= 16; ++a) {
+            for (int b = 0; b <= 16; ++b) {
+                float NdotV = float(a) / 16.0;
+                float NdotL = float(b) / 16.0;
+                float g = geometrySmith(NdotV, NdotL, roughness);
+                maxG = max(maxG, g);
+                minG = min(minG, g);
+                asymmetry = max(asymmetry, abs(g - geometrySmith(NdotL, NdotV, roughness)));
+                nonFinite += bad(g);
+                for (int h = 0; h <= 16; ++h) {
+                    float NdotH = float(h) / 16.0;
+                    nonFinite += bad(distributionGGX(NdotH, roughness));
+                    nonFinite += bad(cookTorranceSpecular(NdotV, NdotL, NdotH, vec3(1.0), roughness));
+                }
+            }
+        }
+        results[r * 8 + 4] = maxG;
+        results[r * 8 + 5] = minG;
+        results[r * 8 + 6] = asymmetry;
+        results[r * 8 + 7] = nonFinite;
+    }
+
+    results[48] = fresnelSchlick(vec3(0.04), 1.0).x;
+    results[49] = fresnelSchlick(vec3(0.04), 0.0).x;
+    float violations = 0.0;
+    float previous = fresnelSchlick(vec3(0.04), 1.0).x;
+    for (int i = 1; i <= 256; ++i) {
+        float value = fresnelSchlick(vec3(0.04), 1.0 - float(i) / 256.0).x;
+        if (value < previous) violations += 1.0;
+        previous = value;
+    }
+    results[50] = violations;
+    results[51] = diffuseEnergyConservation(vec3(0.5), 1.0).x;
+    results[52] = diffuseEnergyConservation(vec3(0.0), 0.0).x;
+
+    // Out-of-contract roughness (0 and above 1) and degenerate angles must still be finite.
+    float extreme = 0.0;
+    const float extremes[4] = float[4](0.0, 1e-4, 1.0, 4.0);
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            float c = float(j) * 0.5;
+            extreme += bad(distributionGGX(c, extremes[i]));
+            extreme += bad(geometrySmith(c, 1.0 - c, extremes[i]));
+            extreme += bad(cookTorranceSpecular(c, 1.0 - c, c, vec3(1.0), extremes[i]));
+            extreme += bad(fresnelSchlick(vec3(0.04), c * 4.0 - 1.0));
+        }
+    }
+    results[53] = extreme;
+    results[54] = geometrySmith(1.0, 1.0, ROUGHNESS[0]);
+    results[55] = float(SAMPLES);
+}

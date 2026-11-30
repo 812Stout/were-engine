@@ -1,0 +1,97 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+// Any hit: runs only for geometry that is not flagged opaque in its BLAS:
+//
+//   light fixtures   the glass and bulb around a point light. Shadow rays towards that light
+//                    pass through them (the fixture is part of the emitter); every other ray
+//                    treats them as the opaque surfaces they are.
+//   masked           the hit is ignored where the material alpha (materialAlpha(): texture *
+//                    factor * vertex colour alpha) is below the material's cutoff - the same
+//                    test the rasterizer's main and shadow passes apply
+//   blended          radiance rays pass through with probability (1 - alpha) (stochastic
+//                    transparency, unbiased); shadow rays always pass, because blended surfaces
+//                    (decals) cast no shadow in the rasterizer either
+//   transmissive     thin glass: shadow rays pass, filtered by transmission x base colour x
+//                    (1 - F)^2 (two interfaces), accumulated in payload.emissive; refracting
+//                    volumes stop shadow rays (light through them arrives by BSDF paths)
+//
+// Texture level of detail for the alpha lookup: radiance rays use the same ray cone footprint
+// as the closest-hit shader, so a masked texture is resolved at a comparable mip to the one
+// the rasterizer samples; shadow rays (no cone) use the top mip, like a shadow map texel
+// covering a fraction of a texture texel.
+
+#include "pt_common.glsl"
+#include "rt_scene.glsl"
+
+layout(location = 0) rayPayloadInEXT HitPayload payload;
+hitAttributeEXT vec2 hitBarycentrics;
+
+void main() {
+    payload.anyHitCount += 1u;
+    if (payload.anyHitCount > kMaxAnyHitInvocations) terminateRayEXT; // bounded traversal (pt_common.glsl)
+
+    RtGeometry geometry = rtGeometries[gl_InstanceCustomIndexEXT + gl_GeometryIndexEXT];
+    bool shadowRay = (gl_IncomingRayFlagsEXT & gl_RayFlagsSkipClosestHitShaderEXT) != 0u;
+
+    uint fixture = rtFixtureLight(geometry);
+    if (shadowRay && fixture != 0u && fixture == payload.shadowLight) {
+        ignoreIntersectionEXT;
+    }
+
+    bool blended = (geometry.flags & RT_GEOMETRY_ALPHA_BLEND) != 0u;
+    bool masked = (geometry.flags & RT_GEOMETRY_ALPHA_MASK) != 0u;
+    bool transmissive = (geometry.flags & RT_GEOMETRY_TRANSMISSIVE) != 0u;
+    if (!blended && !masked && !transmissive) return; // opaque material (a fixture seen by any other ray): accept
+    if (blended && shadowRay) {
+        ignoreIntersectionEXT;
+    }
+
+    Material material = materials[geometry.material];
+    uvec3 index = rtTriangleIndices(geometry, gl_PrimitiveID);
+    vec3 bary = vec3(1.0 - hitBarycentrics.x - hitBarycentrics.y, hitBarycentrics.x, hitBarycentrics.y);
+    vec2 uv0 = rtVertexUv(index.x);
+    vec2 uv1 = rtVertexUv(index.y);
+    vec2 uv2 = rtVertexUv(index.z);
+    vec2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    float vertexAlpha = rtVertexColor(index.x).a * bary.x + rtVertexColor(index.y).a * bary.y + rtVertexColor(index.z).a * bary.z;
+
+    float lod = 0.0;
+    if (!shadowRay) {
+        vec3 p0 = rtVertexPosition(index.x);
+        vec3 p1 = rtVertexPosition(index.y);
+        vec3 p2 = rtVertexPosition(index.z);
+        vec3 faceCross = cross(mat3(gl_ObjectToWorldEXT) * (p1 - p0), mat3(gl_ObjectToWorldEXT) * (p2 - p0));
+        float worldArea = length(faceCross);
+        float uvArea = abs((uv1.x - uv0.x) * (uv2.y - uv0.y) - (uv2.x - uv0.x) * (uv1.y - uv0.y));
+        float coneWidth = payload.coneWidth + payload.coneSpread * gl_HitTEXT;
+        float cosine = worldArea > 0.0 ? abs(dot(faceCross / worldArea, gl_WorldRayDirectionEXT)) : 1.0;
+        ivec2 size = textureSize(textures[nonuniformEXT(material.baseColorTexture)], 0);
+        lod = max(0.5 * log2(max(uvArea, 1e-12) / max(worldArea, 1e-12)) + log2(max(coneWidth, 1e-6) / max(cosine, 0.05)) +
+                      0.5 * log2(float(size.x) * float(size.y)),
+                  0.0);
+    }
+    vec4 texel = textureLod(textures[nonuniformEXT(material.baseColorTexture)], uv, lod);
+    float alpha = materialAlpha(material, texel.a, vertexAlpha);
+
+    if (blended) {
+        if (randomFloat(payload.rngState) >= alpha) ignoreIntersectionEXT;
+    } else if (masked && alpha < material.alphaCutoff) {
+        ignoreIntersectionEXT;
+    }
+    if (transmissive && shadowRay) {
+        if ((material.flags & MATERIAL_FLAG_THIN_WALLED) == 0u) return; // a refracting volume: blocks
+        vec3 p0 = rtVertexPosition(index.x);
+        vec3 p1 = rtVertexPosition(index.y);
+        vec3 p2 = rtVertexPosition(index.z);
+        vec3 faceCross = cross(mat3(gl_ObjectToWorldEXT) * (p1 - p0), mat3(gl_ObjectToWorldEXT) * (p2 - p0));
+        float cosTheta = length(faceCross) > 0.0 ? abs(dot(normalize(faceCross), gl_WorldRayDirectionEXT)) : 1.0;
+        float F = fresnelDielectric(cosTheta, max(material.transmission.y, 1.0001));
+        vec3 tint = texel.rgb * material.baseColorFactor.rgb;
+        payload.emissive *= clamp(material.transmission.x, 0.0, 1.0) * tint * ((1.0 - F) * (1.0 - F));
+        if (max(payload.emissive.r, max(payload.emissive.g, payload.emissive.b)) < 1e-4) return; // as good as opaque
+        ignoreIntersectionEXT;
+    }
+}

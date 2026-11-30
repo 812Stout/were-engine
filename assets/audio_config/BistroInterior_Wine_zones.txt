@@ -1,0 +1,3 @@
+# Were Engine audio zones: <indoor|outdoor> minX minY minZ maxX maxY maxZ (scene units)
+# This scene is the restaurant interior only: all of it is indoors (the sky rays find openings in the model).
+indoor -4 -2 -22 21 12 9

@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Diffuse irradiance cube map. Each texel stores the cosine-weighted average radiance of the
+// hemisphere around its direction n:
+//
+//     value(n) = (1 / pi) * integral over the hemisphere of L(w) * cos(theta) dw  =  E(n) / pi
+//
+// so a Lambertian surface's outgoing radiance is simply albedo * value(n). The integral is a
+// Riemann sum over (phi, theta) with the sin(theta) Jacobian; samples come from a blurred mip
+// of the environment so the fixed step does not alias. The sun disc is clamped out: the
+// shadowed directional light represents it (see Environment::load).
+#include "cube_utils.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform samplerCube environment;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray target;
+
+layout(push_constant) uniform PushConstants {
+    uint size;        // face size in texels
+    float lod;        // environment mip to sample
+    uint sampleCount; // samples along theta; phi uses four times as many
+    float maxLuminance; // samples brighter than this (the sun disc) are clamped to it
+} pc;
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.size || id.y >= pc.size) return;
+    vec3 n = cubeDirection(id.z, (vec2(id.xy) + 0.5) / float(pc.size));
+    vec3 t, b;
+    basisAround(n, t, b);
+
+    uint thetaSteps = pc.sampleCount;
+    uint phiSteps = pc.sampleCount * 4u;
+    float dTheta = 0.5 * PI / float(thetaSteps);
+    float dPhi = 2.0 * PI / float(phiSteps);
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < phiSteps; ++i) {
+        float phi = (float(i) + 0.5) * dPhi;
+        for (uint j = 0u; j < thetaSteps; ++j) {
+            float theta = (float(j) + 0.5) * dTheta;
+            float sinTheta = sin(theta);
+            float cosTheta = cos(theta);
+            vec3 dir = (cos(phi) * t + sin(phi) * b) * sinTheta + n * cosTheta;
+            vec3 radiance = textureLod(environment, dir, pc.lod).rgb;
+            float luminance = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+            if (luminance > pc.maxLuminance) radiance *= pc.maxLuminance / luminance;
+            sum += radiance * cosTheta * sinTheta;
+        }
+    }
+    vec3 value = sum * dTheta * dPhi / PI;
+    imageStore(target, ivec3(id), vec4(value, 1.0));
+}

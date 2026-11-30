@@ -1,0 +1,39 @@
+# build outputs
+build/
+build-*/
+out/
+.vs/
+.vscode/
+CMakeUserPresets.json
+vcpkg_installed/
+
+# caches (scene / texture caches)
+cache/
+
+# logs, crash dumps, diagnostics written next to the executable
+*.log
+*.dmp
+build_log*.txt
+gpu_compat.ini
+gpu_pipeline_compile.inprogress
+screenshots/
+ngx/
+
+# user settings
+*.ini
+settings*.txt
+
+# compiled binaries
+*.exe
+*.dll
+*.obj
+*.pdb
+*.lib
+*.ilk
+*.spv
+
+# local environment / secrets
+.env
+.env.*
+*.pem
+*.key

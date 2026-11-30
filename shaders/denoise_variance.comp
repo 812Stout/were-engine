@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Variance estimation: the luminance variance of each pixel's accumulated mean, which steers
+// the a-trous filter's edge-stopping (noisy pixels are filtered harder than converged ones).
+//
+//   history >= 4 frames   temporal estimate: (E[l^2] - E[l]^2) / n
+//   history <  4 frames   too few samples (just disoccluded, or temporal accumulation off):
+//                         a 7x7 bilateral estimate over neighbours on the same surface (plane
+//                         distance and normal weights), divided by the history length. The
+//                         pixel's colour is replaced by the same neighbourhood mean, which
+//                         gives the first a-trous iteration a less noisy start (as in SVGF).
+//
+// Writes filterImages[0] = (illumination, variance).
+
+#include "denoise_common.glsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisyImage);
+    if (!insideImage(p, size)) return;
+
+    vec4 history = imageLoad(historyImage, p);
+    vec4 specularHistory = imageLoad(specularHistoryImage, p);
+    vec4 lengths = imageLoad(lengthImage, p);
+    float n = lengths.r;
+    float ns = lengths.b;
+    GSample g = loadG(p);
+    if (g.depth <= 0.0) {
+        imageStore(filterImages[0], p, vec4(0.0));
+        imageStore(filterImages[2], p, vec4(0.0));
+        return;
+    }
+
+    vec3 color = history.rgb;
+    vec3 specular = specularHistory.rgb;
+    float variance = max(history.a - luminance(color) * luminance(color), 0.0) / max(n, 1.0);
+    float specularVariance = max(specularHistory.a - luminance(specular) * luminance(specular), 0.0) / max(ns, 1.0);
+    if (n < 4.0 || ns < 4.0) {
+        // Short history (just disoccluded, temporal accumulation off, a new reflection): a 7x7
+        // bilateral estimate over the same surface for whichever signal is short.
+        vec3 position = worldPosition(p, g.depth);
+        float footprint = length(pc.rayDx.xyz) * g.depth;
+        float roughness = imageLoad(specularAlbedoImage, p).a;
+        vec3 sumColor = vec3(0.0), sumSpecular = vec3(0.0);
+        vec2 sumMoments = vec2(0.0), sumSpecularMoments = vec2(0.0);
+        float sumWeight = 0.0, sumSpecularWeight = 0.0;
+        for (int y = -3; y <= 3; ++y)
+            for (int x = -3; x <= 3; ++x) {
+                ivec2 q = p + ivec2(x, y);
+                if (!insideImage(q, size)) continue;
+                GSample h = loadG(q);
+                if (h.depth <= 0.0) continue;
+                float planeDistance = abs(dot(g.normal, worldPosition(q, h.depth) - position));
+                float distancePixels = length(vec2(x, y));
+                float w = exp(-planeDistance / (pc.phiDepth * footprint * max(distancePixels, 1.0) + 1e-4)) *
+                          pow(max(dot(g.normal, h.normal), 0.0), pc.phiNormal);
+                vec4 hq = imageLoad(historyImage, q);
+                float lq = luminance(hq.rgb);
+                sumColor += hq.rgb * w;
+                sumMoments += vec2(lq, hq.a) * w;
+                sumWeight += w;
+                // Specular: only neighbours of similar roughness (their lobes differ otherwise).
+                float ws = w * exp(-abs(imageLoad(specularAlbedoImage, q).a - roughness) * 8.0);
+                vec4 sq = imageLoad(specularHistoryImage, q);
+                sumSpecular += sq.rgb * ws;
+                sumSpecularMoments += vec2(luminance(sq.rgb), sq.a) * ws;
+                sumSpecularWeight += ws;
+            }
+        if (n < 4.0) {
+            sumWeight = max(sumWeight, 1e-6);
+            color = sumColor / sumWeight;
+            vec2 m = sumMoments / sumWeight;
+            variance = max(m.y - m.x * m.x, 0.0) / max(n, 1.0);
+        }
+        if (ns < 4.0) {
+            sumSpecularWeight = max(sumSpecularWeight, 1e-6);
+            specular = sumSpecular / sumSpecularWeight;
+            vec2 m = sumSpecularMoments / sumSpecularWeight;
+            specularVariance = max(m.y - m.x * m.x, 0.0) / max(ns, 1.0);
+        }
+    }
+    imageStore(filterImages[0], p, vec4(color, variance));
+    imageStore(filterImages[2], p, vec4(specular, specularVariance));
+}

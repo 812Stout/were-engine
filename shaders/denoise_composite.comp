@@ -1,0 +1,90 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Re-modulation: radiance = diffuse albedo * D + specular albedo * S + emission, for the selected stage of the
+// reconstruction (raw samples, temporal accumulation, or the filtered result), plus the
+// denoiser's debug views and the raw | denoised split screen.
+// Writes the HDR target, or filterImages[1 - sourceIndex] when temporal anti-aliasing follows.
+
+#include "denoise_common.glsl"
+
+// Two estimates of the pixel's radiance:
+//   filtered   albedo * (spatially filtered illumination) + emission: low noise from the first
+//              frame on, but the filter's luminance edge-stopping drops some energy of bright
+//              outliers (a known SVGF bias), and demodulating jittered samples by their own albedo
+//              inflates specular noise on dark textures
+//   radiance   the plain 1/n mean of this pixel's samples: for a still camera exactly the
+//              reference accumulation, but noisy while the history is short
+// The output moves from the first to the second as the history grows (from the moving-history
+// cap to the history cap). Temporal accumulation without the spatial filter uses the radiance
+// mean throughout; without temporal accumulation there is only the filter. Images are only read
+// when the selected output needs them.
+vec3 finalColor(ivec2 p, bool rawView) {
+    bool spatial = (pc.flags & DN_FLAG_SPATIAL) != 0u;
+    bool temporal = (pc.flags & DN_FLAG_TEMPORAL) != 0u;
+    vec3 emission = imageLoad(emissionImage, p).rgb;
+    if (rawView) {
+        vec3 raw = imageLoad(albedoImage, p).rgb * imageLoad(noisyImage, p).rgb + emission;
+        if ((pc.flags & DN_FLAG_SPECULAR) != 0u) raw += imageLoad(specularAlbedoImage, p).rgb * imageLoad(noisySpecularImage, p).rgb;
+        return raw;
+    }
+    float lo = float(pc.movingHistoryCap);
+    float hi = max(float(pc.historyCap), lo + 1.0);
+    float converged = !temporal ? 0.0 : !spatial ? 1.0 : smoothstep(lo, hi, imageLoad(lengthImage, p).g);
+    vec3 radianceMean = converged > 0.0 ? imageLoad(radianceHistoryImage, p).rgb : vec3(0.0);
+    if (converged >= 1.0) return radianceMean;
+    vec3 illumination = spatial ? imageLoad(filterImages[pc.sourceIndex], p).rgb : imageLoad(historyImage, p).rgb;
+    vec3 specular = spatial ? imageLoad(filterImages[2u + pc.sourceIndex], p).rgb : imageLoad(specularHistoryImage, p).rgb;
+    vec3 filtered = imageLoad(albedoHistoryImage, p).rgb * illumination + imageLoad(specularAlbedoHistoryImage, p).rgb * specular +
+                    emission;
+    return mix(filtered, radianceMean, converged);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisyImage);
+    if (!insideImage(p, size)) return;
+
+    vec3 color;
+    switch (pc.mode) {
+    case DN_MODE_RAW: color = finalColor(p, true); break;
+    case DN_MODE_TEMPORAL:
+        color = (pc.flags & DN_FLAG_TEMPORAL) != 0u
+                    ? imageLoad(radianceHistoryImage, p).rgb
+                    : imageLoad(albedoImage, p).rgb * imageLoad(historyImage, p).rgb +
+                          imageLoad(specularAlbedoImage, p).rgb * imageLoad(specularHistoryImage, p).rgb + imageLoad(emissionImage, p).rgb;
+        break;
+    case DN_MODE_VARIANCE: {
+        // Relative standard deviation of the accumulated mean: blue = converged, red = 50 % or more.
+        vec4 history = imageLoad(historyImage, p);
+        float n = imageLoad(lengthImage, p).r;
+        float l = luminance(history.rgb);
+        float variance = n > 0.0 ? max(history.a - l * l, 0.0) / n : 0.0;
+        color = n > 0.0 ? heatColor(sqrt(variance) / max(l, 1e-3) * 2.0) : vec3(0.02);
+        break;
+    }
+    case DN_MODE_HISTORY: {
+        // Blue = just disoccluded (1 frame), red = at the history cap.
+        float n = imageLoad(lengthImage, p).r;
+        color = n > 0.0 && loadG(p).depth > 0.0 ? heatColor((n - 1.0) / max(float(pc.historyCap) - 1.0, 1.0)) : vec3(0.02);
+        break;
+    }
+    case DN_MODE_MOTION: {
+        vec2 motion = imageLoad(motionImage, p).xy;
+        // Red/green = horizontal/vertical motion (16 px = full), sky darker.
+        color = vec3(clamp(abs(motion) / 16.0, 0.0, 1.0), 0.0) * (loadG(p).depth > 0.0 ? 1.0 : 0.5) + 0.02;
+        break;
+    }
+    default: {
+        bool compare = (pc.flags & DN_FLAG_COMPARE) != 0u;
+        color = finalColor(p, compare && float(p.x) < pc.splitX);
+        if (compare && abs(float(p.x) + 0.5 - pc.splitX) < 1.0) color = vec3(1.0, 0.85, 0.1);
+        break;
+    }
+    }
+    color = min(max(color, vec3(0.0)), vec3(60000.0));
+    if ((pc.flags & DN_FLAG_TO_FILTER) != 0u)
+        imageStore(filterImages[1u - pc.sourceIndex], p, vec4(color, 1.0));
+    else
+        imageStore(outputImage, p, vec4(color, 1.0));
+}

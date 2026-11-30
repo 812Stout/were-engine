@@ -1,0 +1,37 @@
+# Were Engine weather preset
+# Built-in preset: Fog
+time_of_day = 8
+sun_from_time = 1
+sun_elevation = 45
+sun_azimuth = 210
+latitude = 45
+sun_azimuth_offset = 0
+cloud_coverage = 0.85
+cloud_density = 0.6
+cloud_base = 500
+cloud_top = 1400
+cloud_type = 0.05
+convection = 0.05
+erosion = 0.5
+anvil = 0
+cloud_scale = 1
+cirrus = 0
+clear_radius = 0
+wind_speed = 1
+wind_direction = 60
+gustiness = 0.1
+rain_intensity = 0
+snow_intensity = 0
+wetness_override = 0.35
+puddle_amount = 1
+drainage_intensity = 1
+hydrology_time_scale = 30
+turbidity = 6
+fog_density = 6
+fog_height = 80
+sun_intensity = 1
+auto_exposure = 1
+exposure_compensation = 0
+lightning_frequency = 0
+transition_seconds = 20
+audio_volume = 1

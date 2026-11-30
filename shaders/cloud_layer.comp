@@ -1,0 +1,195 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Cloud layer profile: statistics of the actual cloud density field per altitude, and from them
+// the statistical transmittance of the sun's beam over paths too long to ray march.
+//
+//   mode 0  statistics: one workgroup per altitude bin (kCloudProfileBins between the layer's
+//           base and top), 64 threads x 96 samples along lines 150 m apart. The far field of a
+//           sun path is the field between the scene and the sun, so the lines run along the sun's
+//           azimuth on the sun side of the camera (0..74 km out, +-24 km across, shifted every
+//           frame); with a high sun (azimuth meaningless, paths short) they rotate and cover
+//           +-48 km around the camera. The result is blended over frames (push.blend = weight of
+//           the new estimate). Per bin: cloud fraction (share
+//           of samples with extinction > 2e-3 /m), mean cloud chord (cloudy length / number of
+//           cloud segments), mean in-cloud extinction, area-mean extinction. Density at lod 1
+//           with the same 0.85 erosion factor as the cloud shadow map.
+//   mode 1  far field: one workgroup, one thread per bin. Beam transmittance from the bin's
+//           altitude along the sun direction until the path leaves the layer (spherical shell,
+//           up to 400 km at a horizontal sun): binary Markov mixture of cloud and gaps
+//           (weather::markovPropagate in cloud_optics.cpp is the CPU twin), 48 segments, with the
+//           statistics of the altitude each segment is at. Plus the mean vertical optical depth
+//           above and below the bin (diffuse light, clouds.glsl cloudAmbient).
+//
+// Output row 0 = statistics, row 1 = far field (see weather_common.glsl). Bounded loops only.
+// The statistics describe the field around the camera and are assumed to hold along the whole
+// path (a horizontally homogeneous deck beyond the weather map window) - documented approximation.
+
+#include "weather_common.glsl"
+#include "clouds.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 27, rgba32f) uniform image2D cloudProfileOut;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+const int kSamples = 96;
+const float kSpacing = 150.0;
+const float kCloudThreshold = 2e-3; // 1/m
+
+shared float sCloudy[64];
+shared float sStarts[64];
+shared float sSigma[64];
+
+float hash11(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return float(x & 0xFFFFFFu) / 16777216.0;
+}
+
+float binAltitude(int bin) {
+    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
+    return base + (float(bin) + 0.5) / float(kCloudProfileBins) * (top - base);
+}
+
+// Statistics of row 0 at altitude h, from this frame's image (mode 1 runs after mode 0 + barrier).
+vec4 statsAt(float h) {
+    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
+    float x = clamp((h - base) / max(top - base, 1.0) * float(kCloudProfileBins) - 0.5, 0.0, float(kCloudProfileBins - 1));
+    int i0 = int(floor(x));
+    int i1 = min(i0 + 1, kCloudProfileBins - 1);
+    return mix(imageLoad(cloudProfileOut, ivec2(i0, 0)), imageLoad(cloudProfileOut, ivec2(i1, 0)), x - float(i0));
+}
+
+// One homogeneous stretch of the Markov mixture (cover c, cloud chord, in-cloud extinction).
+vec2 markovPropagate(vec2 psi, float cover, float chord, float sigma, float s) {
+    cover = clamp(cover, 0.0, 0.9999);
+    if (s <= 0.0 || cover < 1e-4 || sigma <= 0.0) return psi;
+    chord = max(chord, 1.0);
+    float inv1 = 1.0 / chord;
+    float inv0 = cover / (chord * (1.0 - cover));
+    float a = -inv0, b = inv1, c = inv0, d = -(sigma + inv1);
+    float halfTrace = 0.5 * (a + d);
+    float root = sqrt(max(0.25 * (a - d) * (a - d) + b * c, 0.0));
+    float rMinus = halfTrace - root;
+    float det = a * d - b * c;
+    float rPlus = rMinus != 0.0 ? det / rMinus : 0.0;
+    float gap = rPlus - rMinus;
+    vec2 Apsi = vec2(a * psi.x + b * psi.y, c * psi.x + d * psi.y);
+    if (gap < 1e-9) return exp(rMinus * s) * (psi + (Apsi - rMinus * psi) * s);
+    float ePlus = exp(max(rPlus * s, -80.0)), eMinus = exp(max(rMinus * s, -80.0));
+    return (ePlus * (Apsi - rMinus * psi) - eMinus * (Apsi - rPlus * psi)) / gap;
+}
+
+void statistics() {
+    int bin = int(gl_WorkGroupID.x);
+    uint lane = gl_LocalInvocationID.x;
+    float h = binAltitude(bin);
+    float offset = (float(lane) + hash11(push.frame * 64u + uint(bin))) / 64.0 - 0.5;
+    float shiftRandom = hash11(push.frame * 131u + uint(bin) * 7u + 3u);
+    vec2 cam = weather.cameraPosition.xz / weather.cameraPosition.w;
+    vec2 centre = cam - weather.cloudMotion.xy; // camera in cloud space
+    vec2 sunAz = celestialDirection(keyLight()).xz; // beams come from the key light's side
+    vec2 along, origin;
+    if (length(sunAz) > 0.1) {
+        // Sun side: lines along the azimuth from the camera out to the weather map's fade (74 km).
+        along = normalize(sunAz);
+        vec2 across = vec2(-along.y, along.x);
+        float lineLength = float(kSamples) * kSpacing;
+        origin = centre + across * (offset * 48000.0) + along * (shiftRandom * (74000.0 - lineLength));
+    } else {
+        // High sun: rotating lines over +-48 km around the camera (golden angle per frame).
+        float angle = float(push.frame) * 2.39996323 + float(bin) * 0.7;
+        along = vec2(cos(angle), sin(angle));
+        vec2 across = vec2(-along.y, along.x);
+        origin = centre + across * (offset * 96000.0) + along * ((shiftRandom - 0.5) * 96000.0 - 0.5 * float(kSamples) * kSpacing);
+    }
+    float cloudy = 0.0, starts = 0.0, sigmaSum = 0.0;
+    bool previous = false;
+    for (int i = 0; i < kSamples; ++i) {
+        vec2 q = origin + along * (float(i) * kSpacing);
+        vec2 local = q - cam + weather.cloudMotion.xy;
+        float sigma = cloudDensity(vec3(local.x, kPlanetRadius + h, local.y), 1).density * weather.cloudMisc.y * 0.85;
+        bool inCloud = sigma > kCloudThreshold;
+        if (inCloud) {
+            cloudy += 1.0;
+            sigmaSum += sigma;
+            if (!previous) starts += 1.0;
+        }
+        previous = inCloud;
+    }
+    sCloudy[lane] = cloudy;
+    sStarts[lane] = starts;
+    sSigma[lane] = sigmaSum;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            sCloudy[lane] += sCloudy[lane + stride];
+            sStarts[lane] += sStarts[lane + stride];
+            sSigma[lane] += sSigma[lane + stride];
+        }
+        barrier();
+    }
+    if (lane != 0u) return;
+    float total = 64.0 * float(kSamples);
+    float cover = sCloudy[0] / total;
+    vec4 previousStats = imageLoad(cloudProfileOut, ivec2(bin, 0));
+    if (!(previousStats.y > 0.0) || any(isnan(previousStats))) previousStats = vec4(cover, 1500.0, 0.0, 0.0);
+    float chord = sStarts[0] > 0.0 ? sCloudy[0] * kSpacing / sStarts[0] : previousStats.y;
+    float sigmaCloud = sCloudy[0] > 0.0 ? sSigma[0] / sCloudy[0] : previousStats.z;
+    vec4 current = vec4(cover, clamp(chord, kSpacing, 200000.0), sigmaCloud, cover * sigmaCloud);
+    // w (the area-mean extinction) is blended as such: it stays exact, cover x sigma of the
+    // blended values would not be.
+    vec4 blended = mix(previousStats, current, wSaturate(push.blend));
+    imageStore(cloudProfileOut, ivec2(bin, 0), blended);
+}
+
+void farField() {
+    // Threads 0..31: the Sun (row 1), 32..63: the Moon (row 2).
+    int light = int(gl_LocalInvocationID.x) / kCloudProfileBins;
+    int bin = int(gl_LocalInvocationID.x) % kCloudProfileBins;
+    if (light > 1) return;
+    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
+    float h = binAltitude(bin);
+    vec3 L = celestialDirection(light);
+    vec3 o = vec3(0.0, kPlanetRadius + h, 0.0);
+    float exitTop = raySphere(o, L, kPlanetRadius + top).y;
+    vec2 baseHit = raySphere(o, L, kPlanetRadius + base);
+    float pathEnd = max(exitTop, 0.0);
+    if (L.y < 0.0 && baseHit.x > 0.0) pathEnd = min(pathEnd, baseHit.x);
+    pathEnd = min(pathEnd, 400000.0);
+    const int kSegments = 48;
+    float ds = pathEnd / float(kSegments);
+    vec4 s0 = statsAt(h);
+    vec2 psi = vec2(1.0 - clamp(s0.x, 0.0, 0.9999), clamp(s0.x, 0.0, 0.9999));
+    for (int i = 0; i < kSegments; ++i) {
+        float hs = length(o + L * ((float(i) + 0.5) * ds)) - kPlanetRadius;
+        vec4 st = statsAt(hs);
+        psi = markovPropagate(psi, st.x, st.y, st.z, ds);
+        if (psi.x + psi.y < 1e-7) break;
+    }
+    float transmittance = clamp(psi.x + psi.y, 0.0, 1.0);
+    // Mean vertical optical depth above / below this altitude (trapezoid over the bins).
+    float binHeight = (top - base) / float(kCloudProfileBins);
+    float above = 0.5 * imageLoad(cloudProfileOut, ivec2(bin, 0)).w * binHeight;
+    float below = above;
+    for (int k = 0; k < kCloudProfileBins; ++k) {
+        float w = imageLoad(cloudProfileOut, ivec2(k, 0)).w * binHeight;
+        if (k > bin) above += w;
+        if (k < bin) below += w;
+    }
+    imageStore(cloudProfileOut, ivec2(bin, 1 + light), vec4(transmittance, above, below, 0.0));
+}
+
+void main() {
+    if (push.mode == 0u) statistics();
+    else farField();
+}

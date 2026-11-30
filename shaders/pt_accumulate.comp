@@ -1,0 +1,54 @@
+#version 460
+
+// Progressive accumulation for the path tracer: folds this frame's samples into the running
+// mean and writes the mean to the HDR scene target that tone mapping reads.
+//
+//   mean_n+k = (mean_n * n + frame * k) / (n + k)
+//
+// with n samples accumulated so far and k samples in this frame's image (already averaged).
+// The first frame after a reset replaces the mean outright, so stale contents (including
+// NaNs from another view) can never leak into a new accumulation.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D sampleImage;
+layout(set = 0, binding = 1, rgba32f) uniform image2D accumulationImage;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D hdrImage;
+
+layout(push_constant) uniform PushConstants {
+    uint previousSamples; // n
+    uint newSamples;      // k
+    uint mode;            // 0 = radiance, 1 = sample count heat map
+    uint maxSamples;      // accumulation limit, 0 = unlimited (scale of the heat map)
+} pc;
+
+vec3 heatColor(float t) {
+    t = clamp(t, 0.0, 1.0);
+    return clamp(vec3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(hdrImage);
+    if (pixel.x >= size.x || pixel.y >= size.y) return;
+
+    vec4 frameSample = imageLoad(sampleImage, pixel);
+    vec4 mean = frameSample;
+    if (pc.previousSamples > 0u) {
+        vec4 previous = imageLoad(accumulationImage, pixel);
+        float total = float(pc.previousSamples + pc.newSamples);
+        mean = previous + (frameSample - previous) * (float(pc.newSamples) / total);
+    }
+    imageStore(accumulationImage, pixel, mean);
+
+    vec3 color = mean.rgb;
+    if (pc.mode == 1u) {
+        // Every pixel has the same count (no adaptive sampling): blue = few samples, red = the
+        // limit (or 4096 when unlimited), on a logarithmic scale.
+        float count = float(pc.previousSamples + pc.newSamples);
+        float limit = float(pc.maxSamples > 0u ? pc.maxSamples : 4096u);
+        color = heatColor(log2(count + 1.0) / log2(limit + 1.0));
+    }
+    // Half floats: keep the stored value finite.
+    imageStore(hdrImage, pixel, vec4(min(color, vec3(60000.0)), 1.0));
+}

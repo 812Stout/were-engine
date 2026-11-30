@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Sky lighting from the rendered sky: projects the procedural sky cube (clouds, haze, the ground
+// below the horizon) onto order-2 spherical harmonics and derives what the rest of the weather
+// shades with (weather_common.glsl SkyLighting):
+//   irradianceUp     sky light on an up-facing surface (rain drops, ground bounce, the CPU's
+//                    exposure meter and surface drying via the readback)
+//   averageRadiance  4 pi average: the in-scattering source of the higher scattering orders in the
+//                    haze, so the haze below a closed deck is lit by the deck, not by the sun
+//   sh               the full projection: the rasterizer's diffuse sky light on any normal
+//   feedback         beam transmittance at the camera and below the deck, the cloud layer's mean
+//                    optical depth and cover (read back by the CPU: exposure, UI)
+// One workgroup, 256 threads x 16 directions of a Fibonacci sphere (4096 samples of the 256^2
+// cube's mip 2), shared-memory reduction. Runs after the cube face update; the next frame's sky
+// reads the result (a closed loop: clouds lit by the sky they are part of, converging over frames).
+
+#define SKY_LIGHTING_WRITER
+#include "sky_common.glsl"
+
+layout(local_size_x = 256) in;
+
+const int kThreads = 256;
+const int kPerThread = 16;
+const int kDirections = kThreads * kPerThread;
+
+shared vec3 sCoefficients[9][kThreads];
+
+void shBasis(vec3 n, out float y[9]) {
+    y[0] = 0.282095;
+    y[1] = 0.488603 * n.y;
+    y[2] = 0.488603 * n.z;
+    y[3] = 0.488603 * n.x;
+    y[4] = 1.092548 * n.x * n.y;
+    y[5] = 1.092548 * n.y * n.z;
+    y[6] = 0.315392 * (3.0 * n.z * n.z - 1.0);
+    y[7] = 1.092548 * n.x * n.z;
+    y[8] = 0.546274 * (n.x * n.x - n.y * n.y);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    vec3 acc[9];
+    for (int k = 0; k < 9; ++k) acc[k] = vec3(0.0);
+    for (int j = 0; j < kPerThread; ++j) {
+        // Fibonacci sphere: uniform in solid angle.
+        float i = float(int(lane) + j * kThreads) + 0.5;
+        float z = 1.0 - 2.0 * i / float(kDirections);
+        float r = sqrt(max(1.0 - z * z, 0.0));
+        float phi = i * 2.39996323;
+        vec3 dir = vec3(r * cos(phi), z, r * sin(phi));
+        vec3 L = textureLod(weatherSkyCube, dir, 2.0).rgb;
+        if (any(isnan(L)) || any(isinf(L))) L = vec3(0.0);
+        float y[9];
+        shBasis(dir, y);
+        for (int k = 0; k < 9; ++k) acc[k] += L * y[k];
+    }
+    for (int k = 0; k < 9; ++k) sCoefficients[k][lane] = acc[k];
+    barrier();
+    for (uint stride = uint(kThreads) / 2u; stride > 0u; stride >>= 1u) {
+        if (lane < stride)
+            for (int k = 0; k < 9; ++k) sCoefficients[k][lane] += sCoefficients[k][lane + stride];
+        barrier();
+    }
+    if (lane != 0u) return;
+    float weight = 4.0 * W_PI / float(kDirections);
+    vec3 sh[9];
+    for (int k = 0; k < 9; ++k) {
+        sh[k] = sCoefficients[k][0] * weight;
+        skyLight.sh[k] = vec4(sh[k], 0.0);
+    }
+    // Irradiance on an up-facing surface (cosine lobe around +Y), Ramamoorthi & Hanrahan.
+    const float A0 = W_PI, A1 = 2.0 * W_PI / 3.0, A2 = W_PI / 4.0;
+    vec3 up = A0 * 0.282095 * sh[0] + A1 * 0.488603 * sh[1] + A2 * (0.315392 * -1.0 * sh[6] + 0.546274 * -1.0 * sh[8]);
+    // w: beam transmittance from the middle of the cloud layer (are there sunlit cloud faces? - the
+    // CPU's exposure meter keys on them only if there are).
+    float midLayer = 0.5 * (weather.cloudLayer.x + weather.cloudLayer.y);
+    skyLight.irradianceUp = vec4(max(up, vec3(0.0)), cloudFarSunTransmittance(midLayer));
+    skyLight.averageRadiance = vec4(max(sh[0] * 0.282095, vec3(0.0)), 1.0);
+    // Feedback for the CPU: beam transmittance at the camera and below the deck, mean vertical
+    // optical depth of the layer, largest cloud fraction over the layer's altitudes.
+    float cover = 0.0;
+    for (int k = 0; k < kCloudProfileBins; k += 2) {
+        float h = weather.cloudLayer.x + (float(k) + 0.5) / float(kCloudProfileBins) * (weather.cloudLayer.y - weather.cloudLayer.x);
+        cover = max(cover, cloudLayerStats(h).x);
+    }
+    float tauMean = cloudFarField(weather.cloudLayer.x).y + cloudFarField(weather.cloudLayer.x).z;
+    skyLight.feedback = vec4(cloudSunVisibility(planetCamera()), regionalSunVisibility(), tauMean, cover);
+}

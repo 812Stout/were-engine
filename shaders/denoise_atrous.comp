@@ -1,0 +1,108 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// One edge-avoiding a-trous wavelet iteration (Dammertz et al. 2010, as used by SVGF): a 3x3
+// or 5x5 B-spline kernel whose taps are 'stepSize' pixels apart (1, 2, 4, 8, 16 ... over the
+// iterations), each tap weighted by
+//
+//   plane distance   |n_p . (X_q - X_p)|: how far the neighbour's surface point lies off this
+//                    pixel's tangent plane, relative to the pixel footprint times the tap
+//                    distance. Unlike a screen-space depth gradient this accepts neighbours on
+//                    steeply inclined surfaces and rejects those on a different surface.
+//   normal           max(0, n_p . n_q) ^ phiNormal
+//   luminance        exp(-|l_p - l_q| / (phiColor * sigma_p)), sigma_p = standard deviation
+//                    of this pixel's mean (3x3 Gaussian-prefiltered variance)
+//
+// Variance is filtered with the squared weights (it describes the filtered mean's noise),
+// so the luminance test tightens from iteration to iteration.
+// Both signals in one pass (shared geometry taps): diffuse filterImages[src] -> [1 - src],
+// specular [2 + src] -> [3 - src]. The specular kernel is additionally limited to the
+// reflection's footprint, ~1 px for mirrors growing with roughness^2 (a mirror reflection is
+// sharp: spreading it over neighbours is the blur the single-signal filter had), and to
+// neighbours of similar roughness.
+
+#include "denoise_common.glsl"
+
+float gaussianVariance(uint image, ivec2 p, ivec2 size) {
+    const float kernel[2][2] = {{1.0 / 4.0, 1.0 / 8.0}, {1.0 / 8.0, 1.0 / 16.0}};
+    float variance = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
+            variance += imageLoad(filterImages[image], q).a * kernel[abs(y)][abs(x)];
+        }
+    return variance;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisyImage);
+    if (!insideImage(p, size)) return;
+    uint src = pc.sourceIndex;
+    uint dst = 1u - src;
+
+    vec4 centre = imageLoad(filterImages[src], p);
+    vec4 specularCentre = imageLoad(filterImages[2u + src], p);
+    GSample g = loadG(p);
+    if (g.depth <= 0.0) {
+        imageStore(filterImages[dst], p, centre);
+        imageStore(filterImages[2u + dst], p, specularCentre);
+        return;
+    }
+
+    float sigma = pc.phiColor * sqrt(max(gaussianVariance(src, p, size), 0.0)) + 1e-6;
+    bool specularSignal = (pc.flags & DN_FLAG_SPECULAR) != 0u;
+    float specularSigma = specularSignal ? pc.phiColor * sqrt(max(gaussianVariance(2u + src, p, size), 0.0)) + 1e-6 : 1.0;
+    float centreLuminance = luminance(centre.rgb);
+    float specularCentreLuminance = luminance(specularCentre.rgb);
+    float roughness = imageLoad(specularAlbedoImage, p).a;
+    float specularRadius = 1.0 + 48.0 * roughness * roughness; // pixels
+    vec3 position = worldPosition(p, g.depth);
+    float footprint = length(pc.rayDx.xyz) * g.depth;
+
+    const float wide[3] = float[3](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+    const float narrow[2] = float[2](1.0 / 2.0, 1.0 / 4.0);
+    bool wideKernel = (pc.flags & DN_FLAG_WIDE_KERNEL) != 0u;
+    int radius = wideKernel ? 2 : 1;
+    int stepSize = int(pc.stepSize);
+
+    float centreWeight = wideKernel ? wide[0] * wide[0] : narrow[0] * narrow[0];
+    vec3 sumColor = centre.rgb * centreWeight;
+    float sumVariance = centre.a * centreWeight * centreWeight;
+    float sumWeight = centreWeight;
+    vec3 sumSpecular = specularCentre.rgb * centreWeight;
+    float sumSpecularVariance = specularCentre.a * centreWeight * centreWeight;
+    float sumSpecularWeight = centreWeight;
+    for (int y = -radius; y <= radius; ++y)
+        for (int x = -radius; x <= radius; ++x) {
+            if (x == 0 && y == 0) continue;
+            ivec2 q = p + ivec2(x, y) * stepSize;
+            if (!insideImage(q, size)) continue;
+            GSample h = loadG(q);
+            if (h.depth <= 0.0) continue;
+            float kernelWeight = wideKernel ? wide[abs(x)] * wide[abs(y)] : narrow[abs(x)] * narrow[abs(y)];
+            float planeDistance = abs(dot(g.normal, worldPosition(q, h.depth) - position));
+            float tapDistance = length(vec2(x, y)) * float(stepSize);
+            float wDepth = exp(-planeDistance / (pc.phiDepth * footprint * tapDistance + 1e-4));
+            float wNormal = pow(max(dot(g.normal, h.normal), 0.0), pc.phiNormal);
+            float wGeometry = kernelWeight * wDepth * wNormal;
+
+            vec4 sq = imageLoad(filterImages[src], q);
+            float w = wGeometry * exp(-abs(luminance(sq.rgb) - centreLuminance) / sigma);
+            sumColor += sq.rgb * w;
+            sumVariance += sq.a * w * w;
+            sumWeight += w;
+
+            float footprintWeight = exp(-(tapDistance * tapDistance) / (specularRadius * specularRadius));
+            if (!specularSignal || footprintWeight < 1e-3) continue;
+            vec4 ss = imageLoad(filterImages[2u + src], q);
+            float ws = wGeometry * footprintWeight * exp(-abs(imageLoad(specularAlbedoImage, q).a - roughness) * 8.0) *
+                       exp(-abs(luminance(ss.rgb) - specularCentreLuminance) / specularSigma);
+            sumSpecular += ss.rgb * ws;
+            sumSpecularVariance += ss.a * ws * ws;
+            sumSpecularWeight += ws;
+        }
+    imageStore(filterImages[dst], p, vec4(sumColor / sumWeight, sumVariance / (sumWeight * sumWeight)));
+    imageStore(filterImages[2u + dst], p,
+               vec4(sumSpecular / sumSpecularWeight, sumSpecularVariance / (sumSpecularWeight * sumSpecularWeight)));
+}

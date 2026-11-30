@@ -1,0 +1,4 @@
+# Were Engine footstep surfaces: <material name> = <concrete|wood|gravel|grass|dirt|tile>
+# The restaurant floor is modelled as hexagonal tile; it plays wooden footsteps (as requested).
+MASTER_Interior_01_Floor_Tile_Hexagonal_BLENDSHADER = wood
+Paris_Doormat = wood

@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// The camera's meter: log-average luminance of the final HDR frame (after the weather composite,
+// before exposure and tone mapping), on a 64 x 32 grid. Read back by the CPU (WeatherSystem exposure):
+// it sees what the natural-light model cannot - lamps, lit windows - so a lantern-lit square at night is
+// exposed like one. One workgroup.
+
+#define SKY_LIGHTING_WRITER
+#include "weather_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 19, rgba16f) uniform readonly image2D hdrImage;
+
+shared float sLog[256];
+shared float sCount[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    ivec2 size = imageSize(hdrImage);
+    float sum = 0.0, count = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        uint i = lane * 8u + k;               // 0 .. 2047
+        vec2 cell = vec2(float(i % 64u), float(i / 64u)) + 0.5;
+        ivec2 p = ivec2(cell / vec2(64.0, 32.0) * vec2(size));
+        vec3 c = imageLoad(hdrImage, clamp(p, ivec2(0), size - 1)).rgb;
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722)) / max(weather.nightSky.w, 1e-6); // undo the pre-exposure
+        if (isnan(l) || isinf(l)) continue;
+        sum += log(max(l, 1e-12));
+        count += 1.0;
+    }
+    sLog[lane] = sum;
+    sCount[lane] = count;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            sLog[lane] += sLog[lane + stride];
+            sCount[lane] += sCount[lane + stride];
+        }
+        barrier();
+    }
+    if (lane == 0u) skyLight.sceneMeter = vec4(sCount[0] > 0.0 ? exp(sLog[0] / sCount[0]) : 0.0, sCount[0] > 0.0 ? 1.0 : 0.0, 0.0, 0.0);
+}

@@ -1,0 +1,120 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Temporal accumulation of the half-resolution sky view. The sky is effectively at infinity, so
+// history is reprojected by direction only (pure rotation of the previous view-projection).
+// History is clipped to the variance box of the current 3x3 neighbourhood in YCoCg (rejects
+// ghosting from cloud motion and lightning flashes, keeps the jitter averaging).
+
+#include "weather_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 16, rgba32f) uniform readonly image2D skyRaw;
+layout(set = 0, binding = 17, rgba32f) uniform writeonly image2D skyViewOut;
+layout(set = 0, binding = 18) uniform sampler2D skyHistory;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+vec3 toYCoCg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+// Luminance-compressed space for the statistics (bright sun-lit edges must not dominate).
+vec3 compress(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+vec3 expand(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4); }
+
+// Previous-frame UV of this pixel's view direction (sky at infinity: rotation only); false when
+// it falls outside the previous view.
+bool reproject(ivec2 pixel, ivec2 size, out vec2 prevUv) {
+    vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+    vec4 target = weather.invViewProj * vec4(ndc, 1.0, 1.0);
+    vec3 d = normalize(target.xyz / target.w - weather.cameraPosition.xyz);
+    vec4 prevClip = weather.prevViewProj * vec4(d, 0.0);
+    prevUv = vec2(-1.0);
+    if (!(prevClip.w > 1e-5)) return false;
+    prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+    return all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+}
+
+void main() {
+    ivec2 size = imageSize(skyRaw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+
+    vec4 current = imageLoad(skyRaw, pixel);
+    // Statistics of THIS frame's marched samples around the pixel. With quarter-rate marching only
+    // one pixel of each 2 x 2 block is fresh, so a 3 x 3 window around a marched pixel contains no
+    // other fresh sample: its clip box had zero width, the history was clamped to the new sample
+    // and no temporal accumulation happened at all - the raw, jittered samples (with the diagonal
+    // structure of the IGN jitter) reached the screen as a crosshatch. The 5 x 5 window always
+    // holds 4 to 9 fresh samples (bug found 2026-11-15, see WEATHER_FIDELITY_REPORT.md).
+    bool quarter = (weather.flags.x & WEATHER_FLAG_QUARTER) != 0u && (weather.flags.x & WEATHER_FLAG_HISTORY) != 0u;
+    int radius = quarter ? 2 : 1;
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    vec4 sum = vec4(0.0);
+    float count = 0.0;
+    for (int y = -radius; y <= radius; ++y)
+        for (int x = -radius; x <= radius; ++x) {
+            vec4 s = imageLoad(skyRaw, clamp(pixel + ivec2(x, y), ivec2(0), size - 1));
+            if (s.a < 0.0) continue; // masked (geometry only) or not marched this frame: not a sample
+            vec3 c = toYCoCg(compress(s.rgb));
+            m1 += c;
+            m2 += c * c;
+            sum += s;
+            count += 1.0;
+        }
+    float n = max(count, 1.0);
+    vec3 mean = m1 / n;
+    vec3 sigma = count > 1.0 ? sqrt(max(m2 / n - mean * mean, vec3(0.0))) : vec3(1e4);
+    vec4 neighbourhood = count > 0.0 ? sum / n : vec4(0.0, 0.0, 0.0, 1.0);
+
+    if (current.a < -1.5) {
+        // Quarter rate, not marched this frame: the reprojected history, clipped to the fresh
+        // samples around it (or their mean where there is no history). Without fresh neighbours
+        // the history is used as it is.
+        vec4 fill = neighbourhood;
+        vec2 prevUv;
+        if (reproject(pixel, size, prevUv)) {
+            vec4 history = textureLod(skyHistory, prevUv, 0.0);
+            vec3 h = clamp(toYCoCg(compress(history.rgb)), mean - 1.5 * sigma, mean + 1.5 * sigma);
+            fill = vec4(expand(fromYCoCg(h)), history.a);
+        }
+        if (any(isnan(fill))) fill = vec4(0.0, 0.0, 0.0, 1.0);
+        imageStore(skyViewOut, pixel, fill);
+        return;
+    }
+    if (current.a < 0.0) {
+        // No sky visible here: keep something plausible as future history.
+        imageStore(skyViewOut, pixel, neighbourhood);
+        return;
+    }
+
+    vec4 result = current;
+    if ((weather.flags.x & WEATHER_FLAG_HISTORY) != 0u) {
+        vec2 prevUv;
+        if (reproject(pixel, size, prevUv)) {
+            vec4 history = textureLod(skyHistory, prevUv, 0.0);
+            vec3 h = toYCoCg(compress(history.rgb));
+            // The box always contains the current sample (it is one of the fresh samples).
+            vec3 lo = min(mean - 1.25 * sigma, toYCoCg(compress(current.rgb)));
+            vec3 hi = max(mean + 1.25 * sigma, toYCoCg(compress(current.rgb)));
+            vec3 clipped = clamp(h, lo, hi);
+            vec3 historyColor = expand(fromYCoCg(clipped));
+            float alpha = mix(1.0, 0.1, push.blend); // push.blend: 1 = full history weight allowed
+            result.rgb = mix(historyColor, current.rgb, alpha);
+            result.a = mix(history.a, current.a, alpha);
+        } else if (count > 1.0) {
+            result = neighbourhood; // newly revealed: the neighbourhood mean hides the jitter noise
+        }
+    } else if (count > 1.0) {
+        result = neighbourhood;
+    }
+    if (any(isnan(result))) result = vec4(0.0, 0.0, 0.0, 1.0);
+    imageStore(skyViewOut, pixel, result);
+}

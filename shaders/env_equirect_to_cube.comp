@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Resamples the equirectangular HDR environment into mip 0 of a cube map.
+#include "cube_utils.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;              // equirectangular RGBA16F
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray target; // cube faces as layers
+
+layout(push_constant) uniform PushConstants {
+    uint size;   // face size in texels
+    float lod;   // unused
+    uint sampleCount;
+    float pad;
+} pc;
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.size || id.y >= pc.size) return;
+    vec3 dir = cubeDirection(id.z, (vec2(id.xy) + 0.5) / float(pc.size));
+    vec3 color = textureLod(source, equirectUV(dir), 0.0).rgb;
+    // Half floats top out at 65504; the sun disc of an outdoor HDR can exceed that.
+    imageStore(target, ivec3(id), vec4(min(color, vec3(65000.0)), 1.0));
+}

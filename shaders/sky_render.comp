@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Sky + clouds by ray marching (sky_common.glsl).
+//   mode 0  camera view at half resolution, jittered per frame (sky_resolve.comp accumulates);
+//           rgb = radiance, a = cloud transmittance (the composite dims the sun disc with it)
+//   mode 1  one face of the lighting cube map (miss shader / reflections / sky light of the path
+//           tracer), fewer steps, blended into the previous contents to average the jitter
+
+#include "sky_common.glsl"
+#include "cube_utils.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 15, rgba32f) uniform image2DArray skyCubeOut;
+layout(set = 0, binding = 16, rgba32f) uniform writeonly image2D skyRawOut;
+layout(set = 0, binding = 20, r32f) uniform readonly image2D sceneDistanceImage;
+layout(set = 0, binding = 21) uniform sampler2D rasterDepth;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+// Whether any full-resolution pixel this half-resolution pixel can contribute to (bilinear
+// upsampling footprint: 4 x 4) shows the sky. Pixels fully covered by geometry are not marched.
+bool skyPossible(ivec2 halfPixel) {
+    ivec2 full = ivec2(weather.resolution.xy);
+    ivec2 base = halfPixel * 2 - 1;
+    bool raster = (weather.flags.x & WEATHER_FLAG_RASTER_DEPTH) != 0u;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            ivec2 p = clamp(base + ivec2(x, y), ivec2(0), full - 1);
+            if (raster ? texelFetch(rasterDepth, p, 0).r >= 1.0 : imageLoad(sceneDistanceImage, p).r < 0.0) return true;
+        }
+    return false;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    bool quarter = (weather.flags.x & WEATHER_FLAG_QUARTER) != 0u && (weather.flags.x & WEATHER_FLAG_HISTORY) != 0u;
+    float jitter;
+    if (push.mode == 0u && quarter) {
+        // Quarter rate: a pixel is marched every 4th frame. Its jitter must advance once per march
+        // (frame / 4), and the 4 pixels of a 2 x 2 block are offset by quarters so that together
+        // they stratify [0, 1). The earlier per-pixel IGN of the full frame index advanced each
+        // pixel by 4 x 0.618 = 0.472 per march (an almost alternating sequence) and evaluated IGN
+        // on a sub-lattice it is not designed for: the residual noise kept IGN's diagonal structure.
+        uint blockClass = uint((pixel.x & 1) + 2 * (pixel.y & 1));
+        jitter = fract(wNoise(vec2(pixel >> 1), float(push.frame >> 2u)) + 0.25 * float(blockClass));
+    } else if (push.mode == 0u) {
+        jitter = wNoise(vec2(pixel), float(push.frame));
+    } else {
+        // Cube face: updated every 6th frame, so its jitter advances once per update (the frame
+        // index advanced it by 6 x 0.618 = 0.708 per update - a poorly distributed sequence).
+        jitter = wNoise(vec2(pixel) + vec2(float(push.face) * 17.0, 0.0), float(push.frame / 6u));
+    }
+    if (push.mode == 0u) {
+        ivec2 size = imageSize(skyRawOut);
+        if (any(greaterThanEqual(pixel, size))) return;
+        if (!skyPossible(pixel)) {
+            imageStore(skyRawOut, pixel, vec4(0.0, 0.0, 0.0, -1.0)); // masked: no sky visible here
+            return;
+        }
+        // Quarter rate: this frame marches one pixel of each 2 x 2 block; the resolve fills the
+        // others from the reprojected history (clamped to the fresh neighbours).
+        if (quarter && uint((pixel.x & 1) + 2 * (pixel.y & 1)) != (push.frame & 3u)) {
+            imageStore(skyRawOut, pixel, vec4(0.0, 0.0, 0.0, -2.0));
+            return;
+        }
+        vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
+        vec4 target = weather.invViewProj * vec4(ndc, 1.0, 1.0);
+        vec3 d = normalize(target.xyz / target.w - weather.cameraPosition.xyz);
+        gExactCloudTransmittance = true; // the composite occludes the Sun, the Moon and the stars with it
+        SkyResult sky = renderSky(d, int(weather.cloudQuality.x), int(weather.cloudQuality.y), 10, jitter);
+        vec3 radiance = min(sky.radiance, vec3(60000.0));
+        if (weather.flags.w == WEATHER_DEBUG_MARCH_STEPS)
+            radiance = weatherHeat(float(sky.marchSteps) / max(weather.cloudQuality.x * 4.0, 1.0)) * weather.fog.w;
+        if (any(isnan(radiance))) radiance = vec3(0.0);
+        imageStore(skyRawOut, pixel, vec4(radiance, sky.cloudTransmittance));
+    } else {
+        int size = int(weather.flags.z);
+        if (pixel.x >= size || pixel.y >= size) return;
+        vec3 d = cubeDirection(push.face, (vec2(pixel) + 0.5) / float(size));
+        gSkyBackgroundLod = 1.5;
+        SkyResult sky = renderSky(d, int(weather.cloudQuality.z), max(int(weather.cloudQuality.y) - 2, 3), 6, jitter);
+        vec3 radiance = min(sky.radiance, vec3(60000.0));
+        if (any(isnan(radiance))) radiance = vec3(0.0);
+        ivec3 texel = ivec3(pixel, int(push.face));
+        vec4 previous = imageLoad(skyCubeOut, texel);
+        if (any(isnan(previous))) previous = vec4(radiance, 1.0);
+        imageStore(skyCubeOut, texel, vec4(mix(previous.rgb, radiance, push.blend), 1.0));
+    }
+}

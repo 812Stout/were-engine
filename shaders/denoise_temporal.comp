@@ -1,0 +1,281 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Temporal pass: reprojects last frame's illumination history and moments to this frame and
+// accumulates this frame's noisy illumination into them.
+//
+//   reprojection     pixel centre + motion vector (the surface point's position on the
+//                    previous frame's screen), bilinear over the four nearest history texels
+//   history test     a texel is reused only if it saw the same surface: its depth matches the
+//                    depth this point had in the previous view (relative tolerance) and its
+//                    normal is within the angle tolerance. If no bilinear tap passes, a 3x3
+//                    neighbourhood is tried before the pixel counts as disoccluded.
+//   accumulation     n = min(n_prev + 1, cap);  history = mix(history, sample, 1/n)
+//                    for colour and for the first two luminance moments. The cap is lower
+//                    where the surface moved on screen (repeated resampling would blur) than
+//                    where the camera is still (where the mean simply converges).
+
+#include "denoise_common.glsl"
+
+// Workgroup totals for the statistics counters (one atomic per group and counter).
+shared uint groupSurface;
+shared uint groupReused;
+shared uint groupHistory;
+shared uint groupRays; // rays traced, x16 (the sample image's alpha is the mean over the frame's samples)
+
+void addStats(uint surface, uint reused, uint history) {
+    atomicAdd(groupSurface, surface);
+    atomicAdd(groupReused, reused);
+    atomicAdd(groupHistory, history);
+}
+
+void temporal(ivec2 p, ivec2 size);
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        groupSurface = 0u;
+        groupReused = 0u;
+        groupHistory = 0u;
+        groupRays = 0u;
+    }
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisyImage);
+    if (insideImage(p, size)) {
+        temporal(p, size);
+        atomicAdd(groupRays, uint(imageLoad(noisyImage, p).a * 16.0 + 0.5));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        uint base = pc.statsSlot * 4u;
+        atomicAdd(stats[base + 0u], groupSurface);
+        atomicAdd(stats[base + 1u], groupReused);
+        atomicAdd(stats[base + 2u], groupHistory);
+        atomicAdd(stats[base + 3u], groupRays);
+    }
+}
+
+// Whether history texel q saw the same surface as this pixel (sky: the sky). The depth
+// tolerance is relative, plus what a jittered sample can move along an inclined surface within a
+// pixel ('slopeTolerance', from the pixel footprint and the viewing angle).
+bool historyMatches(ivec2 q, ivec2 size, GSample g, float expectedDepth, float slopeTolerance) {
+    if (!insideImage(q, size)) return false;
+    GSample h = loadPrevG(q);
+    if (g.depth <= 0.0) return h.depth <= 0.0;
+    return h.depth > 0.0 && abs(h.depth - expectedDepth) <= (pc.depthTolerance + slopeTolerance) * expectedDepth &&
+           dot(h.normal, g.normal) >= pc.normalTolerance;
+}
+
+void temporal(ivec2 p, ivec2 size) {
+    vec3 current = imageLoad(noisyImage, p).rgb;
+    vec3 currentAlbedo = imageLoad(albedoImage, p).rgb;
+    // Without the specular signal (the path tracer wrote one combined signal) those inputs are
+    // stale: the specular history stays zero.
+    bool specularSignal = (pc.flags & DN_FLAG_SPECULAR) != 0u;
+    vec4 specularSample = specularSignal ? imageLoad(noisySpecularImage, p) : vec4(0.0);
+    vec3 currentSpecular = specularSample.rgb;
+    vec4 specularAlbedoSample = specularSignal ? imageLoad(specularAlbedoImage, p) : vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 currentSpecularAlbedo = specularAlbedoSample.rgb;
+    float roughness = specularAlbedoSample.a;
+    // This frame's radiance: each signal times exactly the stored (8-bit) albedo it was divided by.
+    vec3 currentRadiance = currentAlbedo * current + currentSpecularAlbedo * currentSpecular + imageLoad(emissionImage, p).rgb;
+    float l = luminance(current);
+    float ls = luminance(currentSpecular);
+    GSample g = loadG(p);
+    bool sky = g.depth <= 0.0;
+
+    vec3 history = vec3(0.0);
+    vec2 moments = vec2(0.0);
+    vec3 albedo = vec3(0.0);
+    vec3 radiance = vec3(0.0);
+    vec3 specularHistory = vec3(0.0);
+    vec2 specularMoments = vec2(0.0);
+    vec3 specularAlbedo = vec3(0.0);
+    float historyLength = 0.0;  // diffuse illumination
+    float radianceLength = 0.0; // radiance and albedo
+    float specularLength = 0.0; // specular illumination
+    bool temporal = (pc.flags & DN_FLAG_TEMPORAL) != 0u && (pc.flags & DN_FLAG_RESET) == 0u;
+    vec4 motion = imageLoad(motionImage, p);
+    bool moving = dot(motion.xy, motion.xy) > 1e-4;
+    if (temporal && abs(motion.x) < 1e3) {
+        vec2 previous = vec2(p) + 0.5 + motion.xy;
+        float expectedDepth = motion.z;
+        vec3 ray = pc.rayOrigin.xyz + (float(p.x) + 0.5) * pc.rayDx.xyz + (float(p.y) + 0.5) * pc.rayDy.xyz;
+        float cosView = abs(dot(g.normal, normalize(ray)));
+        float slopeTolerance = sky ? 0.0 : 2.0 * length(pc.rayDx.xyz) * sqrt(max(1.0 - cosView * cosView, 0.0)) / max(cosView, 0.05);
+        vec2 base = floor(previous - 0.5);
+        vec2 f = previous - 0.5 - base;
+        float weights[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+        const ivec2 offsets[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+        float sum = 0.0;
+        vec4 accumulated = vec4(0.0);
+        vec3 accumulatedAlbedo = vec3(0.0);
+        vec3 accumulatedRadiance = vec3(0.0);
+        vec3 accumulatedLength = vec3(0.0);
+        vec4 accumulatedSpecular = vec4(0.0);
+        vec3 accumulatedSpecularAlbedo = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            ivec2 q = ivec2(base) + offsets[i];
+            if (weights[i] <= 0.0 || !historyMatches(q, size, g, expectedDepth, slopeTolerance)) continue;
+            float w = weights[i];
+            accumulated += imageLoad(prevHistoryImage, q) * w;
+            accumulatedAlbedo += imageLoad(prevAlbedoHistoryImage, q).rgb * w;
+            accumulatedRadiance += imageLoad(prevRadianceHistoryImage, q).rgb * w;
+            accumulatedLength += imageLoad(prevLengthImage, q).rgb * w;
+            accumulatedSpecular += imageLoad(prevSpecularHistoryImage, q) * w;
+            accumulatedSpecularAlbedo += imageLoad(prevSpecularAlbedoHistoryImage, q).rgb * w;
+            sum += w;
+        }
+        bool fallback = false;
+        if (sum < 0.01 && !sky) {
+            // Bilinear footprint failed (thin geometry, an edge): any matching texel nearby. A
+            // neighbour's history is a stand-in, not this pixel's own: it is inherited with at
+            // most 4 frames of weight, so it cannot pile up (copying full-length histories frame
+            // after frame duplicates their outliers and brightens the image).
+            sum = 0.0;
+            accumulated = vec4(0.0);
+            accumulatedAlbedo = vec3(0.0);
+            accumulatedRadiance = vec3(0.0);
+            accumulatedLength = vec3(0.0);
+            accumulatedSpecular = vec4(0.0);
+            accumulatedSpecularAlbedo = vec3(0.0);
+            ivec2 centre = ivec2(floor(previous));
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x) {
+                    ivec2 q = centre + ivec2(x, y);
+                    if (!historyMatches(q, size, g, expectedDepth, slopeTolerance)) continue;
+                    accumulated += imageLoad(prevHistoryImage, q);
+                    accumulatedAlbedo += imageLoad(prevAlbedoHistoryImage, q).rgb;
+                    accumulatedRadiance += imageLoad(prevRadianceHistoryImage, q).rgb;
+                    accumulatedLength += imageLoad(prevLengthImage, q).rgb;
+                    accumulatedSpecular += imageLoad(prevSpecularHistoryImage, q);
+                    accumulatedSpecularAlbedo += imageLoad(prevSpecularAlbedoHistoryImage, q).rgb;
+                    sum += 1.0;
+                }
+            fallback = true;
+        }
+        if (sum > 0.0) {
+            history = accumulated.rgb / sum;
+            moments = vec2(luminance(history), accumulated.a / sum);
+            albedo = accumulatedAlbedo / sum;
+            radiance = accumulatedRadiance / sum;
+            historyLength = accumulatedLength.x / sum;
+            radianceLength = accumulatedLength.y / sum;
+            specularHistory = accumulatedSpecular.rgb / sum;
+            specularMoments = vec2(luminance(specularHistory), accumulatedSpecular.a / sum);
+            specularAlbedo = accumulatedSpecularAlbedo / sum;
+            specularLength = accumulatedLength.z / sum;
+            if (fallback) {
+                historyLength = min(historyLength, 4.0);
+                radianceLength = min(radianceLength, 4.0);
+                specularLength = min(specularLength, 4.0);
+            }
+
+            // Reflections of glossy surfaces move with the reflected point, not with the
+            // surface: its history is read where that point was last frame (bilinear, texels on
+            // a surface facing the same way), blended in by roughness. Mirror-like: all virtual;
+            // rough (>= 0.45): all surface motion, where the two agree anyway.
+            float virtualWeight = 1.0 - smoothstep(0.15, 0.45, roughness);
+            vec4 specularMotion = imageLoad(specularMotionImage, p);
+            if (virtualWeight > 0.0 && specularMotion.z > 0.0 && abs(specularMotion.x) < 1e3 && moving) {
+                vec2 virtualPrevious = vec2(p) + 0.5 + specularMotion.xy;
+                vec2 vb = floor(virtualPrevious - 0.5);
+                vec2 vf = virtualPrevious - 0.5 - vb;
+                float vw[4] = float[4]((1.0 - vf.x) * (1.0 - vf.y), vf.x * (1.0 - vf.y), (1.0 - vf.x) * vf.y, vf.x * vf.y);
+                vec4 virtualSum = vec4(0.0);
+                float virtualLength = 0.0;
+                float virtualTotal = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    ivec2 q = ivec2(vb) + offsets[i];
+                    if (vw[i] <= 0.0 || !insideImage(q, size)) continue;
+                    GSample h = loadPrevG(q);
+                    if (h.depth <= 0.0 || dot(h.normal, g.normal) < pc.normalTolerance) continue;
+                    virtualSum += imageLoad(prevSpecularHistoryImage, q) * vw[i];
+                    virtualLength += imageLoad(prevLengthImage, q).b * vw[i];
+                    virtualTotal += vw[i];
+                }
+                if (virtualTotal > 0.25) {
+                    vec4 v = virtualSum / virtualTotal;
+                    specularHistory = mix(specularHistory, v.rgb, virtualWeight);
+                    specularMoments = vec2(luminance(specularHistory), mix(specularMoments.y, v.a, virtualWeight));
+                    specularLength = mix(specularLength, virtualLength / virtualTotal, virtualWeight);
+                } else {
+                    // The reflected point was not visible on a matching surface: the reflection
+                    // there is new, keep only a short history.
+                    specularLength = min(specularLength, 2.0 + 6.0 * (1.0 - virtualWeight));
+                }
+            }
+        }
+        // Nothing moved: the pixel covers the same footprint as last frame. Jittered samples may
+        // land on different surfaces of an edge pixel, which is exactly what the pixel's mean
+        // must average (anti-aliasing), so the radiance and albedo means continue from the
+        // pixel's own history unconditionally - the reference accumulation, reprojected.
+        if (!moving) {
+            radiance = imageLoad(prevRadianceHistoryImage, p).rgb;
+            albedo = imageLoad(prevAlbedoHistoryImage, p).rgb;
+            specularAlbedo = imageLoad(prevSpecularAlbedoHistoryImage, p).rgb;
+            radianceLength = imageLoad(prevLengthImage, p).g;
+        }
+    }
+
+    float cap = float(max(moving ? pc.movingHistoryCap : pc.historyCap, 1u));
+    float n = min(floor(historyLength + 0.5) + 1.0, cap);
+    float nRadiance = min(floor(radianceLength + 0.5) + 1.0, cap);
+    // Reflections change with the viewpoint: while moving, glossy ones keep a shorter history
+    // (a quarter of the moving cap for mirrors, the full cap from roughness 0.5). The 16-bit
+    // specular history is capped at 64 frames (a 1/n step must stay above half-float rounding).
+    float specularCap = moving ? max(2.0, float(pc.movingHistoryCap) * mix(0.25, 1.0, smoothstep(0.05, 0.5, roughness)))
+                               : min(cap, 64.0);
+    float nSpecular = min(floor(specularLength + 0.5) + 1.0, specularCap);
+    if (historyLength <= 0.0) {
+        history = current;
+        moments = vec2(l, l * l);
+        n = 1.0;
+    } else {
+        history = mix(history, current, 1.0 / n);
+        moments = mix(moments, vec2(l, l * l), 1.0 / n);
+    }
+    if (specularLength <= 0.0) {
+        specularHistory = currentSpecular;
+        specularMoments = vec2(ls, ls * ls);
+        nSpecular = 1.0;
+    } else {
+        specularHistory = mix(specularHistory, currentSpecular, 1.0 / nSpecular);
+        specularMoments = mix(specularMoments, vec2(ls, ls * ls), 1.0 / nSpecular);
+    }
+    // The albedo the filtered illumination is multiplied with is averaged over the jittered
+    // sample positions (anti-aliased). 16-bit: an exponential mean of at least 1/32 per frame
+    // keeps every update above the half-float rounding step; it only matters while the history
+    // is short (see the composite). The radiance mean is 32-bit, 1/n.
+    if (radianceLength <= 0.0) {
+        albedo = currentAlbedo;
+        specularAlbedo = currentSpecularAlbedo;
+        radiance = currentRadiance;
+        nRadiance = 1.0;
+    } else {
+        // Moving with TAA: this frame's albedo as it is. Its history would be resampled (bilinear)
+        // every frame and blur the texture detail it multiplies back onto the filtered light -
+        // the smearing seen while the camera moves; the TAA pass anti-aliases the sharp albedo.
+        // Without TAA the averaged albedo is the anti-aliasing and stays.
+        bool sharpAlbedo = moving && (pc.flags & DN_FLAG_TAA) != 0u;
+        float albedoBlend = max(1.0 / nRadiance, 1.0 / 32.0);
+        albedo = sharpAlbedo ? currentAlbedo : mix(albedo, currentAlbedo, albedoBlend);
+        specularAlbedo = sharpAlbedo ? currentSpecularAlbedo : mix(specularAlbedo, currentSpecularAlbedo, albedoBlend);
+        radiance = mix(radiance, currentRadiance, 1.0 / nRadiance);
+    }
+    if (sky) {
+        history = vec3(0.0);
+        moments = vec2(0.0);
+        n = 0.0;
+        specularHistory = vec3(0.0);
+        specularMoments = vec2(0.0);
+        nSpecular = 0.0;
+    }
+    imageStore(historyImage, p, vec4(history, moments.y));
+    imageStore(lengthImage, p, vec4(n, nRadiance, nSpecular, 0.0));
+    imageStore(albedoHistoryImage, p, vec4(albedo, 1.0));
+    imageStore(radianceHistoryImage, p, vec4(radiance, 1.0));
+    imageStore(specularHistoryImage, p, vec4(min(specularHistory, vec3(60000.0)), min(specularMoments.y, 60000.0)));
+    imageStore(specularAlbedoHistoryImage, p, vec4(specularAlbedo, 1.0));
+    if (!sky) addStats(1u, historyLength > 0.0 ? 1u : 0u, uint(n));
+}

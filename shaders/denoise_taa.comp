@@ -1,0 +1,104 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Temporal anti-aliasing of the composited image. The camera rays are jittered inside their
+// pixel from frame to frame; blending the reprojected previous result with the current one
+// resolves edges and texture detail that the per-pixel G-buffer of a single frame aliases,
+// and it damps frame-to-frame flicker of the filtered result.
+//
+//   history     the previous frame's final image (still in the HDR target), fetched with a
+//               4x4 Catmull-Rom filter at pixel centre + motion vector (bilinear fetches blur
+//               a little more with every frame of motion; the bicubic keeps the detail)
+//   clipping    the history is clipped towards the mean of the current 3x3 neighbourhood in
+//               YCoCg, to within 1.25 standard deviations (variance clipping, Salvi 2016), which
+//               rejects history from surfaces that are no longer visible (no ghosting)
+//   blend       linear, weight of the current frame 'taaBlend'. (A luminance-weighted blend
+//               damps bright outliers but darkens the mean of a noisy input - measured 3-4 %
+//               against the reference - so it is not used.)
+//
+// Reads filterImages[sourceIndex] (current) and the output image (previous result); writes
+// filterImages[1 - sourceIndex], which the renderer copies into the HDR target.
+
+#include "denoise_common.glsl"
+
+vec3 toYCoCg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+vec3 fromYCoCg(vec3 c) {
+    return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(noisyImage);
+    if (!insideImage(p, size)) return;
+    uint dst = 1u - pc.sourceIndex;
+
+    vec3 current = imageLoad(filterImages[pc.sourceIndex], p).rgb;
+    bool rawSide = (pc.flags & DN_FLAG_COMPARE) != 0u && float(p.x) + 1.0 < pc.splitX;
+    if ((pc.flags & DN_FLAG_RESET) != 0u || rawSide) {
+        imageStore(filterImages[dst], p, vec4(current, 1.0));
+        return;
+    }
+
+    // Converged pixels (long history) take the current value: the blend below would give it
+    // more than 95 % weight anyway, so skip the neighbourhood and history fetches.
+    float lo = float(pc.movingHistoryCap);
+    float hi = max(float(pc.historyCap), lo + 1.0);
+    float converged = (pc.flags & DN_FLAG_TEMPORAL) != 0u ? smoothstep(lo, hi, imageLoad(lengthImage, p).g) : 0.0;
+    if (converged >= 0.95) {
+        imageStore(filterImages[dst], p, vec4(current, 1.0));
+        return;
+    }
+
+    // Neighbourhood statistics of the current frame.
+    vec3 mean = vec3(0.0);
+    vec3 meanSq = vec3(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec3 c = toYCoCg(imageLoad(filterImages[pc.sourceIndex], clamp(p + ivec2(x, y), ivec2(0), size - 1)).rgb);
+            mean += c;
+            meanSq += c * c;
+        }
+    mean /= 9.0;
+    vec3 sigma = sqrt(max(meanSq / 9.0 - mean * mean, 0.0));
+
+    vec2 previous = vec2(p) + 0.5 + imageLoad(motionImage, p).xy;
+    vec2 base = floor(previous - 0.5);
+    vec2 f = previous - 0.5 - base;
+    if (base.x < 0.0 || base.y < 0.0 || base.x + 1.0 >= float(size.x) || base.y + 1.0 >= float(size.y)) {
+        imageStore(filterImages[dst], p, vec4(current, 1.0));
+        return;
+    }
+    // Catmull-Rom weights for the taps at -1, 0, 1, 2 around 'base'.
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    float wx[4] = float[4](w0.x, w1.x, w2.x, w3.x);
+    float wy[4] = float[4](w0.y, w1.y, w2.y, w3.y);
+    vec3 history = vec3(0.0);
+    ivec2 b = ivec2(base);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            history += imageLoad(outputImage, clamp(b + ivec2(x - 1, y - 1), ivec2(0), size - 1)).rgb * (wx[x] * wy[y]);
+    history = max(history, vec3(0.0)); // negative lobes; the clipping below bounds overshoot
+
+    // Variance clipping: move the history towards the neighbourhood mean until it lies inside
+    // the box of +-1.25 standard deviations.
+    vec3 h = toYCoCg(history);
+    vec3 extent = sigma * 1.25 + 1e-5;
+    vec3 offset = h - mean;
+    vec3 units = abs(offset / extent);
+    float maxUnit = max(units.x, max(units.y, units.z));
+    if (maxUnit > 1.0) h = mean + offset / maxUnit;
+    history = max(fromYCoCg(h), vec3(0.0));
+
+    // Pixels with a long history are already anti-aliased by their own accumulation, and
+    // clipping a converged image against its noisy neighbourhood would only bias it (outliers
+    // are one-sided): TAA fades out over the same range in which the composite moves to the
+    // plain radiance mean.
+    vec3 result = mix(history, current, mix(pc.taaBlend, 1.0, converged));
+    imageStore(filterImages[dst], p, vec4(result, 1.0));
+}
