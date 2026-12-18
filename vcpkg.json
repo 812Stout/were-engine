@@ -24,7 +24,14 @@
       ]
     },
     "miniaudio",
-    "openfbx",
-    "openvdb"
-  ]
+    "openfbx"
+  ],
+  "features": {
+    "vdb": {
+      "description": "Reads .vdb fire and smoke sequences (slow to build: OpenVDB, TBB, Boost)",
+      "dependencies": [
+        "openvdb"
+      ]
+    }
+  }
 }

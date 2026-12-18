@@ -66,4 +66,6 @@ assets/scenes/
 assets/scans/
 sdk_downloads/
 vcpkg/
+vcpkg-download.zip
+/b/
 local.bat

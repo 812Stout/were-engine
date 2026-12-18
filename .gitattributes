@@ -1,0 +1,2 @@
+# cmd.exe needs CRLF; GitHub zip downloads keep it this way
+*.bat text eol=crlf

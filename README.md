@@ -20,15 +20,21 @@ the engine is still a work in progress. i'm only using sponza and the nvidia bis
 
 ray tracing requires compatible hardware. the regular rasterizer can still be used without it
 
-## building
+## how to play it
 
-you need windows, visual studio 2022 or newer, the c++ desktop development workload, vcpkg and a vulkan 1.3 compatible gpu
+1. click the green **code** button, then **download zip**, and unzip it somewhere short like `C:\were`
+2. double click `build.bat` and wait. it downloads and builds everything it needs into that folder
+3. press a key when it says done. after that just double click `play.bat`
 
-run `build.bat release` to build the project
+the first build can take 10 to 30 minutes. you need windows 10 or 11, internet, about 15 gb free and a vulkan 1.3 gpu. if you don't have the free microsoft c++ build tools it asks to install them
 
-scene assets are not included. you'll need to download the sponza and bistro scenes separately and put them in `assets/scenes`. without them it starts in a small fire demo
+if you have an nvidia card it also asks if you want dlss. that's optional and has nvidia's own license
 
-vcpkg can be in this folder or anywhere `VCPKG_ROOT` points
+`play.bat pt` turns on path tracing, which needs a ray tracing gpu
+
+controls: wasd to walk, mouse to look, shift to sprint, ctrl to crouch, space to jump, f10 for the settings menu, esc to free the mouse (esc again quits)
+
+it starts in a small fire demo. the sponza and bistro scenes are not included, download them separately and put them in `assets/scenes`
 
 the full technical guide is in `docs/ENGINE_GUIDE.md`
 

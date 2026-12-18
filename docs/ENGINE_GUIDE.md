@@ -54,7 +54,7 @@ and a progressive path tracer on hardware ray tracing.
   Without them the renderer runs as a rasterizer and the ray tracing controls are disabled
   with the reason shown. `VK_EXT_ray_tracing_invocation_reorder` (shader execution
   reordering) is used when present.
-- A `vcpkg` checkout, either in this folder (`vcpkg/`) or wherever `VCPKG_ROOT` points. No Vulkan SDK is needed: headers, the
+- A `vcpkg` checkout, which `build.bat` downloads into `vcpkg/` (or set `WERE_VCPKG_ROOT` in `local.bat` to use another one). No Vulkan SDK is needed: headers, the
   validation layer, the GLSL compiler and Dear ImGui come from vcpkg, and Vulkan itself is
   loaded at runtime through volk (the system loader is always used).
 
@@ -83,11 +83,11 @@ cost of the Phase 7 weather has not been measured yet.
 ## Build
 
 ```bat
-build.bat dev        rem optimized + validation layer + assertions (default)
-build.bat release    rem validation and assertions off
+build.bat            rem release: validation and assertions off (default)
+build.bat dev        rem optimized + validation layer + assertions
 ```
 
-The first configure builds the dependencies listed in `vcpkg.json` (about 12 minutes, once).
+The first configure builds the dependencies listed in `vcpkg.json` (about 15 minutes, once). `.vdb` fire sequences need the optional `vdb` feature: set `WERE_CMAKE_ARGS=-DVCPKG_MANIFEST_FEATURES=vdb`.
 Output: `build\<preset>\bin\sponza_renderer.exe`, with shaders and the validation layer beside it.
 
 ## Run
