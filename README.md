@@ -50,6 +50,6 @@ the engine will still run but certain sounds or features may be missing
 
 ## license
 
-this project is licensed under the lgpl v3
+this project is licensed under the gpl v3
 
 third party assets and libraries have their own licenses. check the third party notices before using them&#x20;

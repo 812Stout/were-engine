@@ -1,7 +1,7 @@
 # Third-party notices
 
-Were Engine's own source code is licensed under the GNU Lesser General Public License v3.0
-(see `LICENSE` / `COPYING.LESSER`, which extend the GNU GPL v3.0 in `COPYING`). The components
+Were Engine's own source code is licensed under the GNU General Public License v3.0
+(see `LICENSE`). The components
 below keep their own licences.
 
 ## Code included in this repository
