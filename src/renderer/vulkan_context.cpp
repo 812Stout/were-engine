@@ -403,6 +403,12 @@ void VulkanContext::createDevice() {
     enabled.core.features.depthClamp = depthClampEnabled;
     enabled.core.features.pipelineStatisticsQuery = pipelineStatisticsEnabled;
     enabled.core.features.fillModeNonSolid = wireframeSupported;
+    // The scene pass writes the raster G-buffer next to the HDR target: its attachments have their
+    // own blend state (the HDR target blends transparent surfaces, the G-buffer never blends).
+    // Supported by every desktop GPU this engine targets.
+    if (supported.core.features.independentBlend != VK_TRUE)
+        SPZ_FATAL("The GPU does not support independentBlend (needed by the raster G-buffer)");
+    enabled.core.features.independentBlend = VK_TRUE;
     enabled.v12.bufferDeviceAddress = bufferDeviceAddressEnabled;
 
     uint32_t extCount = 0;

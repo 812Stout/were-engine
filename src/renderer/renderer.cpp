@@ -23,6 +23,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -60,12 +61,13 @@ struct FrameUniforms {
     glm::vec4 pomParams2;
     glm::vec4 secondLightDirection; // weather: the non-key celestial light (unshadowed), rgb irradiance in secondLightColor
     glm::vec4 secondLightColor;
+    glm::mat4 prevViewProj; // motion vectors: last frame's viewProj (this frame's after a history reset)
     struct {
         glm::vec4 positionRange;
         glm::vec4 color;
     } lights[kMaxPointLights];
 };
-static_assert(sizeof(FrameUniforms) == 4 * 64 + 5 * 16 + 16 + kMaxShadowCascades * 64 + 9 * 16 + kMaxPointLights * 32);
+static_assert(sizeof(FrameUniforms) == 4 * 64 + 5 * 16 + 16 + kMaxShadowCascades * 64 + 9 * 16 + 64 + kMaxPointLights * 32);
 
 constexpr uint32_t kFrameFlagVertexColors = 1u;
 constexpr uint32_t kFrameFlagShadows = 2u;
@@ -74,6 +76,8 @@ constexpr uint32_t kFrameFlagRtShadows = 8u;
 constexpr uint32_t kFrameFlagShadowCompare = 16u;
 constexpr uint32_t kFrameFlagPom = 32u;
 constexpr uint32_t kFrameFlagPomSelfShadow = 64u;
+constexpr uint32_t kFrameFlagDeferredAmbient = 128u; // FRAME_FLAG_DEFERRED_AMBIENT
+constexpr uint32_t kSceneDrawDeferAmbient = 1u;      // SCENE_DRAW_DEFER_AMBIENT
 
 constexpr uint32_t kGeometrySetBindings = 6;
 
@@ -116,7 +120,10 @@ uint32_t tonemapMode(DebugView view) {
     case DebugView::DenoiseTemporal:
     case DebugView::DenoiseVariance:
     case DebugView::DenoiseHistory:
-    case DebugView::MotionVectors: return 0;
+    case DebugView::SsilvbIndirect: // stage 2 radiance views (tone mapped)
+    case DebugView::SsrReflection:
+    case DebugView::IndirectDiffuse:
+    case DebugView::IndirectSpecular: return 0;
     case DebugView::Overdraw: return 2;
     default: return 1;
     }
@@ -167,6 +174,21 @@ const char* debugViewName(DebugView view) {
     case DebugView::DirectLighting: return "direct lighting";
     case DebugView::IndirectLighting: return "indirect lighting";
     case DebugView::InstanceId: return "acceleration structure instances";
+    case DebugView::GBufferNormal: return "G-buffer: normal";
+    case DebugView::GBufferRoughness: return "G-buffer: roughness";
+    case DebugView::GBufferBaseColor: return "G-buffer: base colour";
+    case DebugView::GBufferMetallic: return "G-buffer: metallic";
+    case DebugView::GBufferOcclusion: return "G-buffer: occlusion";
+    case DebugView::HiZMin: return "Hi-Z: nearest depth";
+    case DebugView::HiZMax: return "Hi-Z: farthest depth";
+    case DebugView::HiZPrevious: return "Hi-Z: previous frame";
+    case DebugView::SsilvbIndirect: return "SSILVB: near-field indirect diffuse";
+    case DebugView::SsilvbVisibility: return "SSILVB: sky visibility (directional AO)";
+    case DebugView::SsilvbBentNormal: return "SSILVB: bent normal";
+    case DebugView::SsrReflection: return "SSR: reflections";
+    case DebugView::SsrConfidence: return "SSR: confidence";
+    case DebugView::IndirectDiffuse: return "indirect diffuse (resolved)";
+    case DebugView::IndirectSpecular: return "indirect specular (resolved)";
     default: return "?";
     }
 }
@@ -182,6 +204,7 @@ bool debugViewSupported(DebugView view, bool pathTraced) {
     case DebugView::Metallic:
     case DebugView::Emissive:
     case DebugView::RayCount:
+    case DebugView::MotionVectors: // rasterizer: from the G-buffer
     case DebugView::Depth: return true;
     // Path tracer only.
     case DebugView::PtSamples:
@@ -189,7 +212,6 @@ bool debugViewSupported(DebugView view, bool pathTraced) {
     case DebugView::DenoiseTemporal:
     case DebugView::DenoiseVariance:
     case DebugView::DenoiseHistory:
-    case DebugView::MotionVectors:
     case DebugView::DirectLighting:
     case DebugView::IndirectLighting:
     case DebugView::InstanceId: return pathTraced;
@@ -219,6 +241,7 @@ const char* denoiserQualityName(DenoiserQuality quality) {
 const char* denoiserBackendName(DenoiserBackend backend) {
     switch (backend) {
     case DenoiserBackend::Custom: return "Custom (SVGF-style, all GPUs)";
+    case DenoiserBackend::DlssRayReconstruction: return "DLSS Ray Reconstruction (NVIDIA RTX)";
     default: return "?";
     }
 }
@@ -234,7 +257,43 @@ void applyDenoiserQuality(DenoiserSettings& settings, DenoiserQuality quality) {
 }
 
 const char* renderModeName(RenderMode mode) {
-    return mode == RenderMode::PathTraced ? "path tracing" : "rasterization";
+    switch (mode) {
+    case RenderMode::PathTraced: return "path tracing";
+    case RenderMode::Hybrid: return "hybrid (in development)";
+    default: return "rasterization";
+    }
+}
+
+// Which G-buffer debug pass a debug view needs in the rasterizer (none for the forward views).
+static RasterGBuffer::DebugMode gbufferDebugMode(DebugView view) {
+    using M = RasterGBuffer::DebugMode;
+    switch (view) {
+    case DebugView::GBufferNormal: return M::Normal;
+    case DebugView::GBufferRoughness: return M::Roughness;
+    case DebugView::GBufferBaseColor: return M::BaseColor;
+    case DebugView::GBufferMetallic: return M::Metallic;
+    case DebugView::GBufferOcclusion: return M::Occlusion;
+    case DebugView::MotionVectors: return M::Motion;
+    case DebugView::HiZMin: return M::HiZMin;
+    case DebugView::HiZMax: return M::HiZMax;
+    case DebugView::HiZPrevious: return M::HiZPrevious;
+    default: return M::None;
+    }
+}
+
+// Which stage 2 debug output a debug view needs (hybrid mode only).
+static ScreenSpaceLighting::DebugMode sslDebugMode(DebugView view) {
+    using M = ScreenSpaceLighting::DebugMode;
+    switch (view) {
+    case DebugView::SsilvbIndirect: return M::Gi;
+    case DebugView::SsilvbVisibility: return M::Visibility;
+    case DebugView::SsilvbBentNormal: return M::BentNormal;
+    case DebugView::SsrReflection: return M::Ssr;
+    case DebugView::SsrConfidence: return M::SsrConfidence;
+    case DebugView::IndirectDiffuse: return M::Diffuse;
+    case DebugView::IndirectSpecular: return M::Specular;
+    default: return M::None;
+    }
 }
 
 const char* shadowTechniqueName(ShadowTechnique technique) {
@@ -273,6 +332,8 @@ const char* tonemapperName(Tonemapper tonemapper) {
     case Tonemapper::Aces: return "ACES (fitted)";
     case Tonemapper::Reinhard: return "Reinhard";
     case Tonemapper::Clamp: return "clamp (none)";
+    case Tonemapper::AcesHill: return "ACES (Hill, filmic highlights)";
+    case Tonemapper::Agx: return "AgX (film-like)";
     default: return "?";
     }
 }
@@ -285,7 +346,20 @@ Renderer::Renderer(VulkanContext& context, core::Window& window, const std::file
         // Weather first: its descriptor set layout is set 4 of the path tracing pipeline and set 3 of
         // the rasterizer's weather shading pipelines.
         m_weather.init(context, shaderDirectory);
+        // Fire too: its set is set 5 of the path tracing pipeline.
+        m_fire.init(context, shaderDirectory);
         createDescriptors();
+        // Optional: without it the image goes to the tone mapper as it is.
+        try {
+            m_optics.init(context, shaderDirectory, m_frameSetLayout, m_sceneSetLayout, m_geometrySetLayout);
+        } catch (const std::exception& e) {
+            LOG_ERROR("renderer", "Camera optics (bloom, lens flare) unavailable: {}", e.what());
+        }
+        try {
+            m_volumetrics.init(context, shaderDirectory, m_frameSetLayout, m_sceneSetLayout, m_geometrySetLayout, m_weather.setLayout());
+        } catch (const std::exception& e) {
+            LOG_ERROR("renderer", "Volumetric lighting unavailable: {}", e.what());
+        }
         createFrames();
         createPipelines();
         m_gpuProfiler.init(context, kFramesInFlight);
@@ -296,9 +370,9 @@ Renderer::Renderer(VulkanContext& context, core::Window& window, const std::file
         }
         m_shadows.init(context, shaderDirectory, m_pipelineLayout, ShadowSettings{}.resolution);
         m_environment.init(context, shaderDirectory);
-        // The path tracing pipeline layout has five descriptor sets (Vulkan guarantees only four).
-        if (context.rayTracingEnabled && context.properties.limits.maxBoundDescriptorSets < 5)
-            LOG_ERROR("renderer", "Path tracing disabled: the device binds only {} descriptor sets (5 needed)",
+        // The path tracing pipeline layout has six descriptor sets (Vulkan guarantees only four).
+        if (context.rayTracingEnabled && context.properties.limits.maxBoundDescriptorSets < 6)
+            LOG_ERROR("renderer", "Path tracing disabled: the device binds only {} descriptor sets (6 needed)",
                       context.properties.limits.maxBoundDescriptorSets);
         else if (context.rayTracingEnabled) {
             // Path tracing is optional: a failure to create it (a pipeline the driver rejects) leaves
@@ -307,18 +381,28 @@ Renderer::Renderer(VulkanContext& context, core::Window& window, const std::file
             core::watchdogStage("startup: path tracer");
             try {
                 m_pathTracer.init(context, shaderDirectory, m_frameSetLayout, m_sceneSetLayout, m_geometrySetLayout,
-                                  m_weather.setLayout(), rtGuard);
+                                  m_weather.setLayout(), m_fire.setLayout(), rtGuard);
             } catch (const std::exception& e) {
                 LOG_ERROR("renderer", "Path tracing unavailable: {}. Continuing with the rasterizer.", e.what());
                 VK_CHECK(vkDeviceWaitIdle(context.device));
                 m_pathTracer.shutdown();
             }
         }
+        m_gbuffer.init(context, shaderDirectory);
+        // Stage 2 is optional: without it Hybrid renders like Raster (forward ambient).
+        try {
+            m_ssl.init(context, shaderDirectory, m_frameSetLayout, m_weather.setLayout());
+        } catch (const std::exception& e) {
+            LOG_ERROR("renderer", "Screen-space lighting unavailable: {}", e.what());
+            VK_CHECK(vkDeviceWaitIdle(context.device));
+            m_ssl.shutdown();
+        }
         core::watchdogStage("startup: swapchain");
         createSwapchainResources();
         if (m_pathTracer.available()) m_pathTracer.resize(m_swapchain.extent, m_hdr);
         m_post.init(context, shaderDirectory, m_swapchain.format, m_depthFormat);
         m_post.setInputs(m_hdr.view, m_ldr.view, m_shadows.arrayView(), m_shadows.depthSampler());
+        if (m_optics.available()) m_post.setOpticsInput(m_optics.outputView());
         m_debugRenderer.init(context, shaderDirectory, m_swapchain.format, m_depthFormat, debugFont, kFramesInFlight);
         writeFrameDescriptors();
         LOG_INFO("renderer", "Shading models: legacy Blinn-Phong, PBR (pbr_brdf.glsl) {}",
@@ -363,7 +447,12 @@ void Renderer::destroy() {
 
     m_debugRenderer.shutdown();
     m_post.shutdown();
+    m_volumetrics.shutdown();
+    m_optics.shutdown();
     m_pathTracer.shutdown();
+    m_ssl.shutdown();
+    m_gbuffer.shutdown();
+    m_fire.shutdown();
     m_weather.shutdown();
     m_accel.destroy(m_context);
     destroyBuffer(m_context, m_emissiveTriangleBuffer);
@@ -440,6 +529,11 @@ void Renderer::createSwapchainResources() {
     });
 
     m_weather.resize(m_swapchain.extent, m_hdr, m_depth);
+    m_fire.resize(m_swapchain.extent, m_hdr, m_depth);
+    m_optics.resize(m_swapchain.extent, m_hdr, m_depth);
+    m_volumetrics.resize(m_swapchain.extent, m_hdr, m_depth);
+    m_gbuffer.resize(m_swapchain.extent, m_depth, m_hdr);
+    if (m_ssl.ready()) m_ssl.resize(m_swapchain.extent, m_depth, m_hdr, m_gbuffer);
 
     m_renderFinished.resize(m_swapchain.images.size(), VK_NULL_HANDLE);
     for (size_t i = 0; i < m_renderFinished.size(); ++i) {
@@ -464,6 +558,7 @@ void Renderer::recreateSwapchain() {
     destroySwapchainResources();
     createSwapchainResources();
     m_post.setInputs(m_hdr.view, m_ldr.view, m_shadows.arrayView(), m_shadows.depthSampler());
+    if (m_optics.available()) m_post.setOpticsInput(m_optics.outputView());
     // New accumulation images for the new size; accumulation restarts.
     if (m_pathTracer.available()) m_pathTracer.resize(m_swapchain.extent, m_hdr);
     m_swapchainDirty = false;
@@ -498,12 +593,16 @@ void Renderer::createDescriptors() {
     {
         VkDescriptorSetLayoutBinding bindings[7]{};
         VkDescriptorBindingFlags bindingFlags[7]{};
+        // Compute: the hybrid indirect resolve (screen_space_lighting.cpp) reads the frame uniforms
+        // and the environment maps.
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | rayStages, nullptr};
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rayStages,
+                       nullptr};
         for (uint32_t i = 1; i < 6; ++i)
-            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | rayStages, nullptr};
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                           VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rayStages, nullptr};
         bindings[6] = {6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1,
-                       VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr};
+                       VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr};
         // No acceleration structure exists until a scene is set.
         bindingFlags[6] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
@@ -524,7 +623,8 @@ void Renderer::createDescriptors() {
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[0].descriptorCount = 1;
-        bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | rayStages;
+        // Compute: the lens flare's sun test alpha-tests what its rays hit (camera_optics.h).
+        bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rayStages;
         bindings[1].binding = 1;
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[1].descriptorCount = 1;
@@ -532,7 +632,7 @@ void Renderer::createDescriptors() {
         bindings[2].binding = 2;
         bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[2].descriptorCount = maxTextures;
-        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | rayStages;
+        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rayStages;
 
         const VkDescriptorBindingFlags flags[3] = {
             0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT};
@@ -556,7 +656,7 @@ void Renderer::createDescriptors() {
     if (rayTracing) {
         VkDescriptorSetLayoutBinding bindings[kGeometrySetBindings]{};
         for (uint32_t i = 0; i < 3; ++i)
-            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | rayStages, nullptr};
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT | rayStages, nullptr};
         for (uint32_t i = 3; i < kGeometrySetBindings; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr};
         VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -723,6 +823,9 @@ void Renderer::createPipelines() {
         desc.dynamicCullAndFrontFace = true;
         desc.colorFormat = kHdrFormat;
         desc.depthFormat = m_depthFormat;
+        // Every pipeline drawn in the scene pass declares the G-buffer attachments; only the opaque
+        // PBR pipelines write them (writeExtraColor).
+        desc.extraColorFormats = RasterGBuffer::attachmentFormats();
 
         // One set of scene pipelines per fragment shader variant (see MeshVariant).
         struct VariantShaders {
@@ -750,7 +853,9 @@ void Renderer::createPipelines() {
             mesh.opaque = createGraphicsPipeline(m_context, variantDesc);
             variantDesc.fragmentShader = pbrFrag;
             variantDesc.name = std::format("Mesh Opaque Pipeline (PBR{})", shaders.label);
+            variantDesc.writeExtraColor = true;
             mesh.pbrOpaque = createGraphicsPipeline(m_context, variantDesc);
+            variantDesc.writeExtraColor = false;
 
             variantDesc.alphaBlend = true;
             variantDesc.depthWrite = false;
@@ -764,7 +869,9 @@ void Renderer::createPipelines() {
                 weatherDesc.alphaBlend = false;
                 weatherDesc.depthWrite = true;
                 weatherDesc.name = std::format("Mesh Opaque Pipeline (PBR, weather{})", shaders.label);
+                weatherDesc.writeExtraColor = true;
                 mesh.pbrOpaqueWx = createGraphicsPipeline(m_context, weatherDesc);
+                weatherDesc.writeExtraColor = false;
                 weatherDesc.alphaBlend = true;
                 weatherDesc.depthWrite = false;
                 weatherDesc.name = std::format("Mesh Blend Pipeline (PBR, weather{})", shaders.label);
@@ -802,6 +909,7 @@ void Renderer::createPipelines() {
         sky.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
         sky.colorFormat = kHdrFormat;
         sky.depthFormat = m_depthFormat;
+        sky.extraColorFormats = RasterGBuffer::attachmentFormats(); // drawn in the scene pass, writes none of them
         m_skyPipeline = createGraphicsPipeline(m_context, sky);
     } catch (...) {
         cleanup();
@@ -812,6 +920,7 @@ void Renderer::createPipelines() {
 
 void Renderer::setScene(const scene::Scene& scene) {
     VkDevice device = m_context.device;
+    m_gbuffer.invalidateHistory("scene changed");
     if (m_scene.valid()) {
         VK_CHECK(vkDeviceWaitIdle(device));
         m_accel.destroy(m_context);
@@ -1058,9 +1167,11 @@ GpuMemoryBreakdown Renderer::memoryBreakdown() const {
     memory.geometry = m_scene.geometryBytes;
     memory.shadowMaps = m_shadows.memoryBytes();
     memory.environment = m_environment.memoryBytes() + m_weather.memoryBytes(); // HDR maps + weather sky / clouds / water
-    memory.renderTargets = m_hdr.sizeBytes + m_ldr.sizeBytes + m_depth.sizeBytes;
+    memory.renderTargets = m_hdr.sizeBytes + m_ldr.sizeBytes + m_depth.sizeBytes + m_gbuffer.memoryBytes() +
+                            m_ssl.memoryBytes() + m_optics.memoryBytes() + m_volumetrics.memoryBytes();
     memory.accelerationStructures = m_accel.valid() ? m_accel.stats().residentBytes() : 0;
     memory.pathTracer = m_pathTracer.available() ? m_pathTracer.memoryBytes() : 0;
+    memory.fire = m_fire.memoryBytes();
     return memory;
 }
 
@@ -1125,6 +1236,7 @@ glm::vec3 Renderer::sunIrradiance(const RenderSettings& settings) const {
 
 // Settings that require GPU resources to be recreated.
 void Renderer::applySettingChanges(const RenderSettings& settings) {
+    m_volumetrics.configure(settings.volumetrics);
     if (settings.shadows.resolution != m_shadows.resolution()) {
         CPU_PROFILE_SCOPE("Recreate Shadow Maps");
         VK_CHECK(vkDeviceWaitIdle(m_context.device));
@@ -1145,6 +1257,26 @@ void Renderer::updateUniforms(Frame& frame, const RenderView& view, const Render
     u.proj = view.projection;
     u.viewProj = view.projection * view.view;
     u.invViewProj = glm::inverse(u.viewProj);
+    // Motion vectors: the last rasterized frame's view-projection, unless the history is broken
+    // (first frame, resize, scene change, a path-traced frame in between, a camera cut); then this
+    // frame's, so motion is zero and the readers start their history over.
+    u.prevViewProj = u.viewProj;
+    if (!m_plan.pathTraced) {
+        bool continuous = m_lastRasterFrame + 1 == m_frameNumber;
+        const float sceneSize = glm::length(m_sceneBounds.max - m_sceneBounds.min);
+        if (!continuous) {
+            m_gbuffer.invalidateHistory("raster frames not consecutive");
+        } else if (sceneSize > 0.0f && glm::length(view.position - m_prevCameraPosition) > 0.1f * sceneSize) {
+            m_gbuffer.invalidateHistory("camera cut");
+            continuous = false;
+        }
+        if (continuous && m_gbuffer.framesSinceInvalidation() > 0) u.prevViewProj = m_prevViewProj;
+        else ++m_motionResets;
+        m_prevViewProj = u.viewProj;
+        m_prevCameraPosition = view.position;
+        m_lastRasterFrame = m_frameNumber;
+    }
+    m_frameMotionPrevViewProj = u.prevViewProj;
     u.cameraPosition = glm::vec4(view.position, 1.0f);
     u.sunDirection = glm::vec4(sunDirection(settings), 0.0f);
     u.sunColor = glm::vec4(sunIrradiance(settings), 1.0f);
@@ -1163,7 +1295,8 @@ void Renderer::updateUniforms(Frame& frame, const RenderView& view, const Render
               (weather || (settings.environmentLighting && m_environment.loaded()) ? kFrameFlagEnvironmentLighting : 0u) |
               (m_plan.rayShadows ? kFrameFlagRtShadows : 0u) | (m_plan.compare ? kFrameFlagShadowCompare : 0u) |
               (m_plan.parallax ? kFrameFlagPom : 0u) |
-              (m_plan.parallax && settings.parallax.selfShadow ? kFrameFlagPomSelfShadow : 0u);
+              (m_plan.parallax && settings.parallax.selfShadow ? kFrameFlagPomSelfShadow : 0u) |
+              (m_plan.screenSpaceLighting ? kFrameFlagDeferredAmbient : 0u);
     u.exposure = std::exp2(exposureEv(settings));
 
     const auto& cascades = m_shadows.cascades();
@@ -1206,10 +1339,47 @@ void Renderer::updateUniforms(Frame& frame, const RenderView& view, const Render
         u.lights[i].positionRange = glm::vec4(light.position, range);
         u.lights[i].color = glm::vec4(light.color * intensity, 1.0f);
     }
+    // The rasterizer lights the scene with one unshadowed point light per fire, from the power the
+    // GPU measured a few frames ago (the path tracer samples the fires themselves).
+    if (!m_plan.pathTraced && settings.fire.enabled && settings.fire.lightScene) {
+        for (const FireLightEstimate& fire : m_fire.lights()) {
+            if (u.lightCount >= kMaxPointLights) break;
+            const float strength = std::max({fire.intensity.x, fire.intensity.y, fire.intensity.z});
+            u.lights[u.lightCount].positionRange = glm::vec4(fire.position, physicalLightRange(strength, settings.lightCutoffLux));
+            u.lights[u.lightCount].color = glm::vec4(fire.intensity, 1.0f);
+            ++u.lightCount;
+        }
+    }
     std::memcpy(frame.uniforms.mapped, &u, sizeof(u));
 }
 
-void Renderer::drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>& items) {
+FireViewInputs Renderer::fireView(const RenderView& view, const RenderSettings& settings, bool weather) const {
+    FireViewInputs inputs;
+    inputs.viewProj = view.projection * view.view;
+    inputs.cameraPosition = view.position;
+    inputs.extent = m_swapchain.extent;
+    inputs.pixelAngle = view.fovY / static_cast<float>(std::max(m_swapchain.extent.height, 1u));
+    inputs.sunDirection = sunDirection(settings);
+    inputs.sunIrradiance = sunIrradiance(settings);
+    // Clouds over the smoke: the GPU's measurement of their shadow near the camera.
+    if (weather && m_weather.lightingFeedback().valid) inputs.sunIrradiance *= m_weather.lightingFeedback().localSunVisibility;
+    inputs.sunAngularRadius = glm::radians(std::clamp(settings.sunAngularRadius, 0.0f, 10.0f));
+    inputs.ambientSky = settings.ambientSky;
+    inputs.ambientGround = settings.ambientGround;
+    inputs.weatherSky = weather;
+    inputs.environmentSky = !weather && settings.environmentLighting && m_environment.loaded();
+    inputs.skyIntensity = weather ? 1.0f : settings.environmentIntensity;
+    inputs.weatherCube = m_weather.skyCubeView();
+    inputs.environmentCube = m_environment.loaded() ? m_environment.environmentView() : VK_NULL_HANDLE;
+    inputs.preExposure = preExposureScale(exposureEv(settings), m_plan.pathTraced || !weatherActive(settings));
+    inputs.rasterDepth = !m_plan.pathTraced;
+    inputs.tlas = m_accel.valid() ? m_accel.tlas() : VK_NULL_HANDLE;
+    inputs.sceneVersion = m_sceneVersion;
+    inputs.worldScale = settings.worldScale;
+    return inputs;
+}
+
+void Renderer::drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>& items, uint32_t drawFlags) {
     int currentState = -1;
     for (const DrawItem* item : items) {
         const int state = (item->doubleSided ? 2 : 0) + (item->flipWinding ? 1 : 0);
@@ -1218,7 +1388,7 @@ void Renderer::drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>
             vkCmdSetFrontFace(cmd, item->flipWinding ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
             currentState = state;
         }
-        const ScenePush push{item->drawIndex, 0};
+        const ScenePush push{item->drawIndex, drawFlags};
         vkCmdPushConstants(cmd, m_pipelineLayout, kScenePushStages, 0, sizeof(push), &push);
         vkCmdDrawIndexed(cmd, item->indexCount, 1, item->firstIndex, item->vertexOffset, 0);
         ++m_stats.drawCalls;
@@ -1226,12 +1396,12 @@ void Renderer::drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>
     }
 }
 
-void Renderer::drawScene(VkCommandBuffer cmd, const RenderView& view, const RenderSettings& settings) {
+void Renderer::drawScene(VkCommandBuffer cmd, const RenderView& view, const RenderSettings& settings, ScenePart part) {
     m_stats.totalDraws = static_cast<uint32_t>(m_scene.opaqueDraws.size() + m_scene.blendDraws.size());
     if (!m_scene.valid() || m_stats.totalDraws == 0) return;
 
-    // --- visibility -------------------------------------------------------------------------
-    {
+    // --- visibility (once per frame: the transparent part reuses the lists) ------------------
+    if (part != ScenePart::Transparent) {
         CPU_PROFILE_SCOPE("Frustum Cull");
         const glm::mat4 viewProj = view.projection * view.view;
         const core::Frustum frustum = core::Frustum::fromViewProjection(
@@ -1278,23 +1448,29 @@ void Renderer::drawScene(VkCommandBuffer cmd, const RenderView& view, const Rend
         const VkDescriptorSet weatherSet = m_weather.descriptorSet(m_frameIndex);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_weatherPipelineLayout, 3, 1, &weatherSet, 0, nullptr);
     }
+    m_sceneWeatherShading = weatherShading;
     const VkPipeline pbrOpaque = weatherShading ? mesh.pbrOpaqueWx : mesh.pbrOpaque;
     const VkPipeline pbrBlend = weatherShading ? mesh.pbrBlendWx : mesh.pbrBlend;
     const VkPipeline opaque = overdraw ? m_overdrawPipeline : wireframe ? mesh.wireframe : pbr ? pbrOpaque : mesh.opaque;
     const VkPipeline blend = overdraw ? m_overdrawPipeline : wireframe ? mesh.wireframe : pbr ? pbrBlend : mesh.blend;
-    {
+    // Hybrid stage 2: PBR opaque surfaces leave their ambient term to the indirect resolve.
+    const uint32_t opaqueFlags = m_plan.screenSpaceLighting && pbr && !wireframe && !overdraw ? kSceneDrawDeferAmbient : 0u;
+    if (part != ScenePart::Transparent) {
         prof::GpuZone zone(m_gpuProfiler, cmd, "Scene Opaque", kLabelScene);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque);
-        drawItems(cmd, m_visibleOpaque);
+        drawItems(cmd, m_visibleOpaque, opaqueFlags);
     }
     // The sky fills whatever the opaque geometry left uncovered (depth still at the far plane).
-    const bool sky = settings.showSky && m_environment.loaded() && tonemapMode(settings.debugView) == 0 && !wireframe;
+    const bool sky = settings.showSky && m_environment.loaded() && tonemapMode(settings.debugView) == 0 && !wireframe &&
+                     part != ScenePart::Transparent;
     if (sky) {
         prof::GpuZone zone(m_gpuProfiler, cmd, "Sky", kLabelSky);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skyPipeline);
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
-    if (!m_visibleBlend.empty()) {
+    // The stage 2 debug views show the screen-space signals alone (no glass drawn over them).
+    const bool sslDebug = sslDebugMode(settings.debugView) != ScreenSpaceLighting::DebugMode::None;
+    if (!m_visibleBlend.empty() && settings.drawTransparent && part != ScenePart::OpaqueAndSky && !sslDebug) {
         prof::GpuZone zone(m_gpuProfiler, cmd, "Scene Transparent", kLabelTransparent);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blend);
         drawItems(cmd, m_visibleBlend);
@@ -1324,6 +1500,8 @@ void Renderer::recordPathTracing(VkCommandBuffer cmd, Frame& frame, const Render
     const bool weather = weatherActive(settings);
     inputs.weatherSet = m_weather.descriptorSet(m_frameIndex);
     inputs.weather = weather;
+    inputs.fireSet = m_fire.descriptorSet(m_frameIndex);
+    inputs.fire = m_fire.active();
     if (weather) {
         // The procedural sky cube replaces the HDR image: no sun disc in it (the analytic sun
         // carries the sun), no importance-sampling table for it (BSDF rays find the sky).
@@ -1377,6 +1555,11 @@ void Renderer::recordPathTracing(VkCommandBuffer cmd, Frame& frame, const Render
                                                   .add(settings.clearColor)
                                                   .add(m_environmentVersion)
                                                   .add(weatherLightingHash(settings))
+                                                  // A converging still needs still flames; the real-time
+                                                  // reconstruction follows them instead of restarting.
+                                                  .add(PathTracer::usesReconstruction(settings.pathTracer, settings.debugView)
+                                                           ? uint64_t(0)
+                                                           : m_fire.stateVersion())
                                                   .value;
     inputs.stateHash[PathTracer::kScene] = StateHash().add(m_sceneVersion).add(settings.useVertexColors).value;
     const PathTracerSettings& pt = settings.pathTracer;
@@ -1541,6 +1724,13 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
         weatherView.rasterDepth = !m_plan.pathTraced;
         // Path tracer: the depth buffer only holds something (a clear) when debug lines follow.
         weatherView.depthContentValid = !m_plan.pathTraced || drawDebug;
+        // Light shafts: the weather composite leaves the sunlit air near the camera to them.
+        const bool volumetricRays = m_accel.valid() && m_geometrySet;
+        const bool volumetrics = settings.debugView == DebugView::Lit && m_scene.valid() && (volumetricRays || !m_plan.pathTraced) &&
+                                 m_volumetrics.active(settings.volumetrics, volumetricRays, m_plan.shadowMaps);
+        if (volumetrics && settings.volumetrics.weatherAir && settings.weather.debugView == WeatherDebugView::None && settings.volumetrics.airSamples > 0)
+            weatherView.airHandoverMetres = volumetricRays ? std::clamp(settings.volumetrics.range, 1.0f, 1000.0f)
+                                                           : std::min(settings.volumetrics.range, 0.9f * settings.shadows.maxDistance);
         const bool weather = weatherActive(settings) &&
                              m_weather.recordPrepare(cmd, m_frameIndex, settings, weatherView, m_gpuProfiler);
         m_weatherPreparedThisFrame = weather;
@@ -1553,6 +1743,10 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
                              m_stats.shadowTriangles);
             m_gpuProfiler.endStatistics(cmd, prof::StatsScope::Shadows);
         }
+
+        // --- volumetric fire: simulation, streaming, lighting -----------------------------------
+        const FireViewInputs fireInputs = fireView(view, settings, weather);
+        const bool fire = m_fire.recordPrepare(cmd, m_frameIndex, settings.fire, fireInputs, m_gpuProfiler);
 
         if (m_plan.pathTraced) {
             // --- path tracing into the HDR target -------------------------------------------
@@ -1584,11 +1778,14 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
             depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // debug geometry is depth-tested against it
             depth.clearValue.depthStencil = {1.0f, 0};
+            // Colour attachments 1..3: the raster G-buffer (raster_gbuffer.h), cleared every frame.
+            const auto gbuffer = m_gbuffer.beginScenePass(cmd);
+            const VkRenderingAttachmentInfo colors[1 + RasterGBuffer::kAttachmentCount] = {color, gbuffer[0], gbuffer[1], gbuffer[2]};
             VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
             rendering.renderArea = scissor;
             rendering.layerCount = 1;
-            rendering.colorAttachmentCount = 1;
-            rendering.pColorAttachments = &color;
+            rendering.colorAttachmentCount = 1 + RasterGBuffer::kAttachmentCount;
+            rendering.pColorAttachments = colors;
             rendering.pDepthAttachment = &depth;
 
             m_gpuProfiler.beginStatistics(cmd, prof::StatsScope::Scene);
@@ -1597,20 +1794,110 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
                 vkCmdBeginRendering(cmd, &rendering);
                 vkCmdSetViewport(cmd, 0, 1, &viewport);
                 vkCmdSetScissor(cmd, 0, 1, &scissor);
-                drawScene(cmd, view, settings);
+                drawScene(cmd, view, settings, m_plan.screenSpaceLighting ? ScenePart::OpaqueAndSky : ScenePart::All);
                 vkCmdEndRendering(cmd);
             }
             m_gpuProfiler.endStatistics(cmd, prof::StatsScope::Scene);
         }
+        const bool ssl = m_plan.screenSpaceLighting;
         imageBarrier(cmd, m_hdr.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        // --- G-buffer: Hi-Z pyramid, optional G-buffer debug view -----------------------------
+        {
+            RasterGBuffer::PostSceneParams post;
+            post.debug = gbufferDebugMode(settings.debugView);
+            post.hizLevel = settings.hybrid.hizDebugLevel;
+            post.invViewProj = glm::inverse(view.projection * view.view);
+            post.cameraPosition = view.position;
+            m_gbuffer.recordPostScene(cmd, post, m_gpuProfiler);
+        }
+        // --- hybrid stage 2: screen-space indirect light and reflections, then the transparent
+        //     surfaces over the resolved opaque image -----------------------------------------
+        if (ssl) {
+            ScreenSpaceLighting::FrameParams params;
+            params.settings = &settings.hybrid;
+            params.debug = sslDebugMode(settings.debugView);
+            params.view = view.view;
+            params.projection = view.projection;
+            params.prevViewProj = m_frameMotionPrevViewProj;
+            params.cameraPosition = view.position;
+            params.preExposure = preExposureScale(exposureEv(settings), !weatherActive(settings));
+            params.frameNumber = m_frameNumber;
+            params.gbufferHistory = m_gbuffer.historyValid();
+            params.gbufferParity = m_gbuffer.parity();
+            params.frameSet = frame.frameSet;
+            params.weatherSet = m_sceneWeatherShading ? m_weather.descriptorSet(m_frameIndex) : VK_NULL_HANDLE;
+            {
+                prof::GpuZone zone(m_gpuProfiler, cmd, "Screen-Space Lighting", kLabelScene);
+                m_ssl.record(cmd, params, m_gpuProfiler);
+            }
+            VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            color.imageView = m_hdr.view;
+            color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            depth.imageView = m_depth.view;
+            depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            // The pipelines declare the G-buffer attachments; transparent draws do not write them.
+            const auto late = m_gbuffer.beginLateScenePass(cmd);
+            const VkRenderingAttachmentInfo colors[1 + RasterGBuffer::kAttachmentCount] = {color, late[0], late[1], late[2]};
+            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rendering.renderArea = scissor;
+            rendering.layerCount = 1;
+            rendering.colorAttachmentCount = 1 + RasterGBuffer::kAttachmentCount;
+            rendering.pColorAttachments = colors;
+            rendering.pDepthAttachment = &depth;
+            {
+                prof::GpuZone zone(m_gpuProfiler, cmd, "Transparent Pass", kLabelScene);
+                vkCmdBeginRendering(cmd, &rendering);
+                vkCmdSetViewport(cmd, 0, 1, &viewport);
+                vkCmdSetScissor(cmd, 0, 1, &scissor);
+                drawScene(cmd, view, settings, ScenePart::Transparent);
+                vkCmdEndRendering(cmd);
+            }
+            imageBarrier(cmd, m_hdr.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        }
         } // rasterized scene pass
 
         // --- weather composite: sky, aerial perspective, precipitation ----------------------
         // Not over debug views, and not over a converged reference image (it would apply twice).
         if (weather && settings.debugView == DebugView::Lit && (!m_plan.pathTraced || m_stats.pathTracerFrameSamples > 0))
             m_weather.recordComposite(cmd, m_frameIndex, settings, weatherView, m_gpuProfiler);
+        // --- light shafts in dust, haze and the weather's air ------------------------------------
+        if (volumetrics && (!m_plan.pathTraced || m_stats.pathTracerFrameSamples > 0)) {
+            VolumetricInputs in;
+            in.viewProj = view.projection * view.view;
+            in.cameraPosition = view.position;
+            in.exposureEv = exposureEv(settings);
+            in.preExposure = fireInputs.preExposure;
+            in.worldScale = settings.worldScale;
+            static const auto start = std::chrono::steady_clock::now();
+            in.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+            in.airRangeMetres = weatherView.airHandoverMetres;
+            in.frameNumber = m_frameNumber;
+            in.sceneVersion = m_sceneVersion;
+            in.rasterDepth = !m_plan.pathTraced;
+            in.rayTraced = volumetricRays;
+            in.shadowMaps = m_plan.shadowMaps;
+            in.weather = weather;
+            in.environment = m_environment.loaded();
+            in.frameSet = frame.frameSet;
+            in.sceneSet = m_sceneSet;
+            in.geometrySet = m_geometrySet;
+            in.weatherSet = m_weather.descriptorSet(m_frameIndex);
+            in.lightDirection = glm::normalize(sunDirection(settings));
+            m_volumetrics.record(cmd, m_frameIndex, settings.volumetrics, in, m_gpuProfiler);
+        }
+        // --- fire, smoke and heat haze over it ------------------------------------------------
+        if (fire && settings.debugView == DebugView::Lit && (!m_plan.pathTraced || m_stats.pathTracerFrameSamples > 0))
+            m_fire.recordComposite(cmd, m_frameIndex, fireInputs, m_gpuProfiler);
 
         // --- optional HDR readback (automated image comparisons) ----------------------------
         if (m_hdrReadbackRequested) {
@@ -1635,6 +1922,32 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
             m_hdrReadback.height = extent.height;
         }
 
+        // --- the camera's lens: bloom, flare, vignette (its own image; the HDR target stays) -----
+        const bool optics = settings.optics.enabled && m_optics.available() && settings.debugView == DebugView::Lit;
+        if (optics) {
+            CameraOpticsInputs in;
+            in.viewProj = view.projection * view.view;
+            in.cameraPosition = view.position;
+            in.sunDirection = fireInputs.sunDirection;
+            in.sunIrradiance = sunIrradiance(settings);
+            if (weather && m_weather.lightingFeedback().valid) in.cloudTransmittance = m_weather.lightingFeedback().localSunVisibility;
+            in.sunAngularRadius = glm::radians(std::clamp(settings.sunAngularRadius, 0.05f, 10.0f));
+            in.tanHalfFovY = std::tan(0.5f * view.fovY);
+            in.aspect = view.aspect;
+            in.preExposure = fireInputs.preExposure;
+            in.rayTraced = m_accel.valid() && m_geometrySet;
+            in.depthValid = !m_plan.pathTraced;
+            in.frameSet = frame.frameSet;
+            in.sceneSet = m_sceneSet;
+            in.geometrySet = m_geometrySet;
+            if (fire) {
+                in.fireView = m_fire.filteredView();
+                in.fireRect = m_fire.filteredRect();
+                in.fireSize = m_fire.filteredSize();
+            }
+            m_optics.record(cmd, m_frameIndex, settings.optics, in, m_gpuProfiler);
+        }
+
         // --- post processing into the swapchain image ---------------------------------------
         // The source stage matches the acquire semaphore's wait stage, so the transition
         // happens after the image has actually been acquired.
@@ -1642,6 +1955,7 @@ void Renderer::recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& 
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         TonemapParams tonemap;
+        tonemap.opticsInput = optics;
         tonemap.exposure = std::exp2(exposureEv(settings)) / preExposureScale(exposureEv(settings), m_plan.pathTraced || !weatherActive(settings));
         tonemap.nightVisionCdPerUnit = weatherActive(settings) && settings.weather.nightVision ? kLuxPerRendererUnit : 0.0f;
         tonemap.tonemapper = static_cast<uint32_t>(settings.tonemapper);
@@ -1833,6 +2147,12 @@ bool Renderer::renderFrame(const RenderView& view, const RenderSettings& setting
         m_plan.compare = m_plan.rayShadows && m_plan.shadowMaps && technique == ShadowTechnique::Compare &&
                          debugView != DebugView::ShadowDifference;
         m_plan.parallax = settings.parallax.enabled && m_scene.heightMappedMaterialCount > 0 && !m_plan.pathTraced;
+        // Hybrid stage 2 (screen-space indirect lighting and reflections): PBR shading, the lit
+        // view or one of its own debug views.
+        m_plan.screenSpaceLighting = settings.renderMode == RenderMode::Hybrid && !m_plan.pathTraced && m_scene.valid() &&
+                                     m_ssl.ready() && kPbrAvailable && settings.shadingModel == ShadingModel::Pbr &&
+                                     !settings.wireframe &&
+                                     (debugView == DebugView::Lit || sslDebugMode(debugView) != ScreenSpaceLighting::DebugMode::None);
 
         if (m_plan.pathTraced && !m_wasPathTraced) m_pathTracer.reset("switched to path tracing");
         m_wasPathTraced = m_plan.pathTraced;
@@ -1848,11 +2168,28 @@ bool Renderer::renderFrame(const RenderView& view, const RenderSettings& setting
         m_shadows.update(camera, settings.shadows, sunDirection(settings), m_sceneBounds);
     }
     updateUniforms(frame, view, settings);
-    recordFrame(frame, imageIndex, view, settings, drawDebug, ui);
+    try {
+        recordFrame(frame, imageIndex, view, settings, drawDebug, ui);
+    } catch (const RayReconstructionError& e) {
+        // The command buffer may contain partial NGX work and is still recording: discard it
+        // (never submitted; the fence stays unsignalled until the submit below), disable DLSS-RR
+        // and record the same frame again with the custom denoiser. Only work recorded before the
+        // path tracer (weather prepare) runs twice; nothing after it was recorded.
+        LOG_ERROR("dlss", "DLSS Ray Reconstruction failed in frame {} [stage: {}]: {}. Discarding the unsubmitted command "
+                  "buffer and re-recording the frame with the custom denoiser.",
+                  m_frameNumber, e.stage(), e.what());
+        core::logCommit();
+        VK_CHECK(vkResetCommandPool(device, frame.commandPool, 0));
+        m_pathTracer.disableRayReconstruction(std::string(e.stage()) + ": " + e.what());
+        m_gpuProfiler.beginFrame(m_frameIndex);
+        m_breadcrumbs.beginFrame(m_frameIndex, m_frameNumber);
+        recordFrame(frame, imageIndex, view, settings, drawDebug, ui);
+        LOG_INFO("dlss", "Frame {} re-recorded with the custom denoiser", m_frameNumber);
+    }
     if (m_context.gpuDiagnostics) {
-        LOG_INFO("gpu-diag", "CPU frame {} slot {} recorded; image {} backend {} validation {} errors {} warnings {}; submitting",
+        LOG_INFO("gpu-diag", "CPU frame {} slot {} recorded; image {} backend {} rrActive {} validation {} errors {} warnings {}; submitting",
                  m_frameNumber, m_frameIndex, imageIndex, denoiserBackendName(settings.pathTracer.denoiser.backend),
-                 m_context.validationEnabled,
+                 m_pathTracer.rayReconstructionActive(), m_context.validationEnabled,
                  m_context.validationErrors.load(), m_context.validationWarnings.load());
         core::logCommit(); // opt-in evidence durability; no GPU wait
     }

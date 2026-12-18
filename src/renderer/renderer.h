@@ -25,10 +25,15 @@
 #include "renderer/gpu_resources.h"
 #include "renderer/gpu_scene.h"
 #include "renderer/path_tracer.h"
+#include "renderer/raster_gbuffer.h"
+#include "renderer/screen_space_lighting.h"
 #include "renderer/post_process.h"
 #include "renderer/render_settings.h"
 #include "renderer/shadow_maps.h"
 #include "renderer/swapchain.h"
+#include "renderer/camera_optics.h"
+#include "renderer/volumetric_lighting.h"
+#include "renderer/fire_renderer.h"
 #include "renderer/weather_renderer.h"
 
 #include <array>
@@ -78,6 +83,7 @@ struct GpuMemoryBreakdown {
     uint64_t renderTargets = 0; // HDR, FXAA input, depth
     uint64_t accelerationStructures = 0; // BLAS + TLAS + instance buffer + geometry table
     uint64_t pathTracer = 0;             // sample/accumulation images, denoiser images, SBT, light tables
+    uint64_t fire = 0;                   // simulations, streamed VDB frames, screen images
 };
 
 class Renderer {
@@ -121,11 +127,17 @@ public:
     bool vsync() const { return m_vsync; }
 
     const RenderStats& stats() const { return m_stats; }
+    // Temporal history of the raster G-buffer (tests): resets so far, the last reason, and how many
+    // raster frames had their motion vectors zeroed because of a reset.
+    uint32_t historyResets() const { return m_gbuffer.invalidationCount(); }
+    const std::string& lastHistoryReset() const { return m_gbuffer.lastInvalidation(); }
+    uint64_t motionResets() const { return m_motionResets; }
     const Swapchain& swapchain() const { return m_swapchain; }
     const GpuScene& gpuScene() const { return m_scene; }
     const ShadowMaps& shadows() const { return m_shadows; }
     const Environment& environment() const { return m_environment; }
     const WeatherRenderer& weatherRenderer() const { return m_weather; }
+    FireRenderer& fireRenderer() { return m_fire; }
     WeatherRenderer& weatherRenderer() { return m_weather; }
     // Weather renders this frame (enabled, simulated state present, passes available).
     bool weatherActive(const RenderSettings& settings) const;
@@ -198,8 +210,11 @@ private:
                            bool clearDepth);
     void recordFrame(Frame& frame, uint32_t imageIndex, const RenderView& view, const RenderSettings& settings,
                      bool drawDebug, const UiRecorder& ui);
-    void drawScene(VkCommandBuffer cmd, const RenderView& view, const RenderSettings& settings);
-    void drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>& items);
+    // Which part of the scene a scene pass draws: everything, or (hybrid with screen-space
+    // lighting) the opaque surfaces and sky before the indirect resolve, the transparent ones after.
+    enum class ScenePart { All, OpaqueAndSky, Transparent };
+    void drawScene(VkCommandBuffer cmd, const RenderView& view, const RenderSettings& settings, ScenePart part = ScenePart::All);
+    void drawItems(VkCommandBuffer cmd, const std::vector<const DrawItem*>& items, uint32_t drawFlags = 0);
     void recordScreenshotCopy(VkCommandBuffer cmd, VkImage image);
     void writeScreenshot();
 
@@ -258,9 +273,15 @@ private:
     ShadowMaps m_shadows;
     Environment m_environment;
     WeatherRenderer m_weather;
+    FireRenderer m_fire;
+    CameraOptics m_optics;
+    VolumetricLighting m_volumetrics;
+    FireViewInputs fireView(const RenderView& view, const RenderSettings& settings, bool weather) const;
     PostProcess m_post;
     AccelerationStructures m_accel;
     PathTracer m_pathTracer;
+    RasterGBuffer m_gbuffer;    // hybrid stage 1: G-buffer, motion vectors, Hi-Z, history
+    ScreenSpaceLighting m_ssl;  // hybrid stage 2: SSILVB, SSR, indirect resolve
     // Path tracer light sampling (set 2, bindings 3-4; the environment table lives in m_environment).
     Buffer m_emissiveTriangleBuffer;
     Buffer m_emissiveAliasBuffer;
@@ -276,8 +297,16 @@ private:
         bool rayShadows = false;   // trace sun visibility with ray queries
         bool compare = false;      // split screen between the two
         bool parallax = false;
+        bool screenSpaceLighting = false; // hybrid stage 2: deferred ambient + SSILVB / SSR resolve
     } m_plan;
+    bool m_sceneWeatherShading = false; // the scene pass used the weather shading variants this frame
+    glm::mat4 m_frameMotionPrevViewProj{1.0f}; // this frame's FrameUniforms::prevViewProj
     bool m_wasPathTraced = false;
+    // Motion vectors / temporal history of the raster G-buffer.
+    glm::mat4 m_prevViewProj{1.0f};
+    glm::vec3 m_prevCameraPosition{0.0f};
+    uint64_t m_lastRasterFrame = ~0ull;
+    uint64_t m_motionResets = 0;       // raster frames whose motion vectors were zeroed (history reset)
     bool m_sceneTransmission = false;
     uint64_t m_sceneVersion = 0;       // bumped when geometry, materials or textures change
     uint64_t m_environmentVersion = 0; // bumped when the environment is (re)loaded

@@ -1,0 +1,52 @@
+﻿# Were baseline pre-stage1  (2026-12-09T05:12:54)
+
+=== sponza raster, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --weather off
+[    2.273] [ERROR] [rt      ] [main] shader execution reordering is off on driver 621.47: compiling the SER path tracing pipeline was recorded as 'crashed' on 2026-12-09_04:55:42 (check process exit code 0xc0000005, reported 'compiling pathtrace_ser.rgen.spv'; its log: <were>\build\release\bin\sponza_renderer.rt-probe.log). Start with --rt-compat-reset to check again (for example after a driver update).  (rt_compile_guard.cpp:356)
+[    6.844] [TRAIL] 05:13:01 frame 1 | scene 'NewSponza_Main_glTF_003.gltf' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather off rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 0.0 ms, GPU 0.0 ms, slowest submit-to-present 2 ms | VRAM 1674 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 7 s
+[    8.872] [TRAIL] 05:13:03 frame 509 | scene 'NewSponza_Main_glTF_003.gltf' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather off rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 3.9 ms, GPU 3.9 ms, slowest submit-to-present 5 ms | VRAM 1674 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 9 s
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 15.07, compaction 0.85, TLAS 0.079; wall 38.3 ms
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 3.950 ms (253 fps), CPU work 0.332 ms, GPU 3.878 ms; scene 215 draws / 2.02M tris, shadows 1168 draws / 11.57M tris
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.206 Cascade 1=0.427 Cascade 2=0.553 Cascade 3=0.597 Debug Draw=0.001 FXAA=0.059 Frame=3.878 Scene Opaque=1.562 Scene Pass=1.996 Scene Transparent=0.425 Shadows=1.783 Sky=0.001 Tonemap=0.025 
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 3.93 p90 4.09 p95 4.14 p99 4.33 max 30.35 ms, 1% low 91.9 fps
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 3.93 p90 4.08 p95 4.11 p99 4.14 max 4.15 ms, 1% low 241.4 fps
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK memory: process 1674 MiB of 7330 MiB budget, renderer 931 MiB (textures 384, geometry 145, shadow maps 32, environment 255, render targets 34, acceleration structures 81, path tracer 0)
+[    9.223] [INFO ] [bench   ] [main] BENCHMARK startup: total 6.68 s, scene load 1.63 s, GPU upload 0.23 s, environment 0.23 s
+[    9.349] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza raster, weather clear, sky low
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --weather clear --sky-quality low --weather-freeze
+[    2.294] [ERROR] [rt      ] [main] shader execution reordering is off on driver 621.47: compiling the SER path tracing pipeline was recorded as 'crashed' on 2026-12-09_04:55:42 (check process exit code 0xc0000005, reported 'compiling pathtrace_ser.rgen.spv'; its log: <were>\build\release\bin\sponza_renderer.rt-probe.log). Start with --rt-compat-reset to check again (for example after a driver update).  (rt_compile_guard.cpp:356)
+[    5.446] [TRAIL] 05:13:10 frame 1 | scene 'NewSponza_Main_glTF_003.gltf' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather on rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 0.0 ms, GPU 0.0 ms, slowest submit-to-present 3 ms | VRAM 1674 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 5 s
+[    7.449] [TRAIL] 05:13:12 frame 242 | scene 'NewSponza_Main_glTF_003.gltf' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather on rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 8.3 ms, GPU 8.3 ms, slowest submit-to-present 9 ms | VRAM 1674 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 7 s
+[    9.452] [TRAIL] 05:13:14 frame 480 | scene 'NewSponza_Main_glTF_003.gltf' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather on rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 8.4 ms, GPU 8.3 ms, slowest submit-to-present 9 ms | VRAM 1674 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 9 s
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 11.45, compaction 0.46, TLAS 0.077; wall 29.6 ms
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 8.380 ms (119 fps), CPU work 0.517 ms, GPU 8.318 ms; scene 215 draws / 2.02M tris, shadows 1254 draws / 12.27M tris
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.274 Cascade 1=0.484 Cascade 2=0.551 Cascade 3=0.575 Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 Debug Draw=0.001 FXAA=0.058 Frame=8.318 Scene Opaque=1.827 Scene Pass=2.351 Scene Transparent=0.515 Shadows=1.884 Sky=0.001 Sky Cube Face=0.776 Sky Cube Mips=0.051 Sky Lighting=0.027 Sky Resolve=0.016 Sky View=1.391 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.028 Weather Composite=2.395 Weather Composite Pass=0.888 Weather Maps=0.371 Weather Prepare=1.593 
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 8.33 p90 8.56 p95 8.64 p99 8.92 max 39.81 ms, 1% low 58.2 fps
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 8.30 p90 8.47 p95 8.51 p99 8.74 max 8.97 ms, 1% low 112.7 fps
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK memory: process 1674 MiB of 7330 MiB budget, renderer 912 MiB (textures 384, geometry 145, shadow maps 32, environment 237, render targets 34, acceleration structures 81, path tracer 0)
+[   10.455] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.26 s, scene load 0.18 s, GPU upload 0.20 s, environment 0.23 s
+[   12.541] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro exterior raster, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather off
+[    2.290] [ERROR] [rt      ] [main] shader execution reordering is off on driver 621.47: compiling the SER path tracing pipeline was recorded as 'crashed' on 2026-12-09_04:55:42 (check process exit code 0xc0000005, reported 'compiling pathtrace_ser.rgen.spv'; its log: <were>\build\release\bin\sponza_renderer.rt-probe.log). Start with --rt-compat-reset to check again (for example after a driver update).  (rt_compile_guard.cpp:356)
+[   11.026] [TRAIL] 05:13:29 frame 1 | scene 'BistroExterior.fbx' | raster 1920x1061 vsync off | spp 1 bounces 4 denoiser inactive | weather off rain 0.0 mm/h snow 0.00 coverage 0.00 | frame avg 0.0 ms, GPU 0.0 ms, slowest submit-to-present 2 ms | VRAM 2229 / 7330 MiB | validation off (not checked) | log errors 1 | window focused 11 s
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.80, compaction 1.67, TLAS 0.137; wall 50.6 ms
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 2.135 ms (468 fps), CPU work 0.411 ms, GPU 2.106 ms; scene 671 draws / 1.39M tris, shadows 2840 draws / 4.42M tris
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.156 Cascade 1=0.201 Cascade 2=0.250 Cascade 3=0.375 Debug Draw=0.001 FXAA=0.050 Frame=2.106 Scene Opaque=1.016 Scene Pass=1.035 Scene Transparent=0.007 Shadows=0.983 Sky=0.001 Tonemap=0.026 
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 2.12 p90 2.38 p95 2.42 p99 2.57 max 2.63 ms, 1% low 384.7 fps
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 1.98 p90 2.31 p95 2.32 p99 2.44 max 2.47 ms, 1% low 405.5 fps
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK memory: process 2229 MiB of 7330 MiB budget, renderer 1491 MiB (textures 929, geometry 175, shadow maps 32, environment 255, render targets 34, acceleration structures 64, path tracer 0)
+[   12.304] [INFO ] [bench   ] [main] BENCHMARK startup: total 10.84 s, scene load 5.33 s, GPU upload 0.47 s, environment 0.33 s
+[   12.440] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0

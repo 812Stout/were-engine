@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "fire/fire_params.h"
+
 #include <glm/glm.hpp>
 
 #include <cstdint>
@@ -48,6 +50,24 @@ enum class DebugView : uint32_t {
     DirectLighting,   // path tracer: light reaching the camera after one scattering event (emission + NEE at the first hit)
     IndirectLighting, // path tracer: everything after the first bounce
     InstanceId,       // path tracer: acceleration-structure instance / geometry of the first hit
+    // Raster G-buffer (hybrid stage 1, raster_gbuffer.h): the stored values decoded, comparable with
+    // the forward views above that compute the same quantities directly.
+    GBufferNormal,
+    GBufferRoughness,
+    GBufferBaseColor,
+    GBufferMetallic,
+    GBufferOcclusion,
+    HiZMin,           // Hi-Z pyramid level hybrid.hizDebugLevel, nearest depth
+    HiZMax,           // same level, farthest depth
+    HiZPrevious,      // previous frame's pyramid, level 0 (temporal history)
+    // Hybrid stage 2 (screen_space_lighting.h): produced by the indirect resolve in Hybrid mode.
+    SsilvbIndirect,   // near-field indirect light gathered by SSILVB (denoised)
+    SsilvbVisibility, // directional ambient occlusion: cosine-weighted share of open directions
+    SsilvbBentNormal, // mean open direction
+    SsrReflection,    // screen-space reflection radiance (where it has confidence)
+    SsrConfidence,    // 0 = sky / environment fallback, 1 = screen-space hit
+    IndirectDiffuse,  // final indirect diffuse (near field + sky through open directions)
+    IndirectSpecular, // final indirect specular (SSR blended with the environment fallback)
     Count
 };
 const char* debugViewName(DebugView view);
@@ -55,13 +75,17 @@ const char* debugViewName(DebugView view);
 // cannot produce are disabled in the UI for it (and fall back to "lit" if requested anyway).
 bool debugViewSupported(DebugView view, bool pathTraced);
 
-enum class Tonemapper : uint32_t { Aces, Reinhard, Clamp, Count };
+// Aces: Narkowicz' curve per channel. AcesHill: the fit with the ACES gamut matrices. Agx: Sobotka's
+// film-like transform. The last two take very bright colours (fire, lamps) to white like film does,
+// where a curve per channel pins them at pure yellow or orange.
+enum class Tonemapper : uint32_t { Aces, Reinhard, Clamp, AcesHill, Agx, Count };
 const char* tonemapperName(Tonemapper tonemapper);
 
 // How the frame's image is produced.
 enum class RenderMode : uint32_t {
     Raster,     // rasterizer (shadow maps or ray-queried shadows)
     PathTraced, // progressive path tracing with the hardware ray tracing pipeline
+    Hybrid,     // adaptive hybrid (in development: stage 1 renders as the rasterizer, with the G-buffer)
     Count
 };
 const char* renderModeName(RenderMode mode);
@@ -114,14 +138,20 @@ const char* lightSamplingName(LightSampling strategy);
 
 enum class DenoiserQuality : uint32_t { Low, Medium, High, Custom, Count };
 const char* denoiserQualityName(DenoiserQuality quality);
-// Which reconstruction turns the path tracer's samples into the image.
-enum class DenoiserBackend : uint32_t { Custom, Count };
+// Which reconstruction turns the path tracer's samples into the image. DLSS Ray Reconstruction
+// (NVIDIA RTX GPUs, NGX) falls back to the custom denoiser where it is unavailable.
+enum class DenoiserBackend : uint32_t { Custom, DlssRayReconstruction, Count };
 const char* denoiserBackendName(DenoiserBackend backend);
 
 // Spatiotemporal reconstruction of the path-traced image (SVGF-style, see denoiser.h).
 // 'spatial' and 'temporal' both off = the unbiased progressive reference accumulation.
 struct DenoiserSettings {
-    DenoiserBackend backend = DenoiserBackend::Custom;
+    DenoiserBackend backend = DenoiserBackend::DlssRayReconstruction;
+    uint32_t rrPreset = 4;            // DLSS-RR render preset: 0 driver default, 4 D (measured best here), 5 E, 6 F
+    // DLSS-RR upscaling: the path tracer traces at this fraction of the output resolution per axis
+    // and DLSS-RR reconstructs the full-resolution image. 1 = DLAA (no upscaling), 0.667 Quality,
+    // 0.58 Balanced, 0.5 Performance, 0.333 Ultra Performance. Ray dispatch cost scales with its square.
+    float rrRenderScale = 0.667f;
     // Custom: denoise the specular lobe's light separately (reflection-aware reprojection and
     // roughness-limited filtering). Off by default: measured no gain on the bundled scenes (<= 3 %
     // of pixels glossy) at 2.5-5 ms more ray dispatch time (README, Phase 6).
@@ -147,6 +177,80 @@ struct DenoiserSettings {
 };
 // Sets iterations / kernel of a quality preset (no-op for Custom).
 void applyDenoiserQuality(DenoiserSettings& settings, DenoiserQuality quality);
+
+// The camera's lens and sensor (camera_optics.h). Applied to the finished image.
+struct CameraOpticsSettings {
+    bool enabled = true;
+    bool bloom = true;                // veiling glare: light the lens scatters over the image
+    float bloomStrength = 0.02f;      // share of the light that is scattered (real lenses 0.01 - 0.05)
+    float bloomScatter = 0.7f;        // how wide (0 = tight, 1 = over the whole image)
+    bool lensFlare = true;            // reflections between the lens's glass surfaces, and the star
+    float ghostIntensity = 1.0f;      // 1 = physical
+    float starburst = 1.0f;           // diffraction at the aperture blades; 1 = physical
+    uint32_t lensCoating = 1;         // 0 = uncoated (strong flare), 1 = single layer, 2 = multi-coated
+    float fNumber = 8.0f;             // stopped down: smaller ghosts, longer star
+    uint32_t apertureBlades = 6;
+    float apertureRotation = 0.26f;   // radians
+    float bladeCurvature = 0.1f;      // 0 = straight blades, 1 = round aperture
+    float vignette = 0.2f;            // share of the natural (cosine-fourth) falloff
+    float chromaticAberration = 0.0f; // lateral, 1 = 0.5 % between red and blue at the corner
+    float filmGrain = 0.0f;           // sensor noise
+    float whiteBalance = 6500.0f;     // K of the light rendered neutral (6500 = off; 3200 = tungsten)
+};
+
+// Volumetric lighting (volumetric_lighting.h): light shafts in dust, haze and the weather's air.
+enum class VolumetricQuality : uint32_t { Low, Medium, High, Ultra, Custom, Count };
+const char* volumetricQualityName(VolumetricQuality quality);
+
+inline constexpr uint32_t kMaxDustVolumes = 4; // shaders: kMaxVolumes (volumetric_common.glsl)
+
+// A box of dusty air. Independent of the outdoor haze and of the weather's fog.
+struct DustVolume {
+    glm::vec3 min{0.0f}, max{0.0f}; // scene units
+    float density = 0.03f;          // extinction, 1/m
+    float feather = 0.5f;           // m, fades in from the faces of the box
+    glm::vec3 tint{1.0f};           // colour of the dust (times 'albedo')
+    // How strongly this dust answers to each kind of light; 1 = physical. Beams can be made to stand out
+    // without thickening the air, which would grey out the room as well.
+    float sunGain = 1.0f, lampGain = 1.0f, skyGain = 1.0f;
+    bool enclosedOnly = false;      // only where geometry closes off the sky: rooms, not the garden
+};
+
+struct VolumetricSettings {
+    bool enabled = true;
+    // Every preset but Custom decides resolutionDivisor, the sample counts and filterPasses.
+    VolumetricQuality quality = VolumetricQuality::High;
+    uint32_t resolutionDivisor = 2;  // 1 = full resolution, 2 = half, 3, 4
+    uint32_t dustSamples = 14;       // per ray through dust volumes, one shadow ray each
+    uint32_t airSamples = 8;         // per ray through haze and weather air, one shadow ray each
+    uint32_t lampSamples = 1;        // per ray, over all point lights
+    uint32_t skySamples = 1;         // per ray: daylight from the sky through openings
+    uint32_t filterPasses = 2;       // depth-aware blur after the temporal accumulation
+
+    float density = 1.0f;            // multiplies the density of every dust volume
+    float albedo = 0.95f;            // share of the extinction that scatters; the rest is absorbed
+    float anisotropy = 0.45f;        // Henyey-Greenstein g of dust and haze: 0 = even, towards 1 = forward
+    float sunIntensity = 1.0f;       // 1 = physical
+    float lampIntensity = 1.0f;
+    float skyIntensity = 1.0f;
+    float densityVariation = 0.35f;  // thicker and thinner currents in the dust, 0 = even
+    float haze = 0.0f;               // extinction of an even outdoor haze, 1/m (on top of the weather's air)
+    bool weatherAir = true;          // the weather's own mist and air cast shafts too
+    float range = 80.0f;             // m, haze and weather air are sampled this far
+
+    bool temporal = true;
+    uint32_t historyFrames = 24;
+    uint32_t debugView = 0;          // 1 = scattered light alone, 2 = transmittance
+
+    // Scenes without volumes of their own: one over the whole scene (not larger than 150 m).
+    bool sceneDust = true;
+    float sceneDustDensity = 0.008f; // 1/m
+    bool sceneDustEnclosedOnly = false;
+    uint32_t volumeCount = 0;        // set by the application
+    DustVolume volumes[kMaxDustVolumes];
+};
+// The settings with the preset's values filled in and everything in range.
+VolumetricSettings resolveVolumetricQuality(const VolumetricSettings& settings);
 
 struct PathTracerSettings {
     uint32_t samplesPerFrame = 1;  // paths per pixel traced each frame (1..64)
@@ -246,8 +350,15 @@ inline const char* weatherDebugViewName(WeatherDebugView v) {
     return i < static_cast<uint32_t>(WeatherDebugView::Count) ? names[i] : "off";
 }
 
+// Sky / cloud quality presets (2026-12-02). Reference: full-resolution sky view, every pixel marched every
+// frame with long budgets, the clear air behind the clouds integrated explicitly (no sky-view LUT) - for
+// visual comparisons with a static camera, not for interactive use.
+enum class SkyQuality : uint32_t { Low, Medium, High, Ultra, Reference, Count };
+
 struct WeatherRenderOptions {
     bool enabled = false;
+    SkyQuality skyQuality = SkyQuality::High;
+    uint32_t skyResolutionDivisor = 2; // sky view: 1 full, 2 half, 4 quarter resolution (set by the quality preset)
     uint32_t viewSteps = 72;       // cloud march budget per camera-view pixel (half resolution)
     uint32_t lightSteps = 6;       // cone samples towards the sun per cloud sample
     uint32_t cubeSteps = 40;       // cloud march budget for the lighting cube map
@@ -268,12 +379,56 @@ struct WeatherRenderOptions {
     WeatherDebugView debugView = WeatherDebugView::None; // not saved with the settings
 };
 
+// Sets the march budgets, the sky view resolution and the quarter-rate marching of a quality preset.
+inline void applySkyQuality(WeatherRenderOptions& o, SkyQuality q) {
+    o.skyQuality = q;
+    switch (q) {
+    case SkyQuality::Low: o.viewSteps = 40; o.lightSteps = 4; o.cubeSteps = 24; o.skyResolutionDivisor = 4; o.quarterRate = true; break;
+    case SkyQuality::Medium: o.viewSteps = 56; o.lightSteps = 5; o.cubeSteps = 32; o.skyResolutionDivisor = 2; o.quarterRate = true; break;
+    case SkyQuality::High: o.viewSteps = 72; o.lightSteps = 6; o.cubeSteps = 40; o.skyResolutionDivisor = 2; o.quarterRate = true; break;
+    case SkyQuality::Ultra: o.viewSteps = 128; o.lightSteps = 8; o.cubeSteps = 64; o.skyResolutionDivisor = 2; o.quarterRate = false; break;
+    case SkyQuality::Reference: o.viewSteps = 256; o.lightSteps = 8; o.cubeSteps = 96; o.skyResolutionDivisor = 1; o.quarterRate = false; break;
+    default: break;
+    }
+}
+inline const char* skyQualityName(SkyQuality q) {
+    switch (q) {
+    case SkyQuality::Low: return "low";
+    case SkyQuality::Medium: return "medium";
+    case SkyQuality::High: return "high";
+    case SkyQuality::Ultra: return "ultra";
+    case SkyQuality::Reference: return "reference";
+    default: return "?";
+    }
+}
+
+// Adaptive hybrid renderer (docs/WERE_ROADMAP.md). Stage 1: diagnostics only.
+struct HybridSettings {
+    uint32_t hizDebugLevel = 0; // Hi-Z level shown by the HiZMin / HiZMax debug views
+    // Stage 2: screen-space indirect light (SSILVB) and reflections, Hybrid mode only. With both
+    // off, Hybrid reproduces Raster (the ambient term is still resolved after the scene pass).
+    bool ssilvb = true;
+    uint32_t ssilvbSlices = 2;         // slice directions per pixel and frame (half resolution)
+    uint32_t ssilvbSteps = 8;          // samples per slice side
+    float ssilvbRadius = 6.0f;         // world-space gather radius (m); at most half the screen height in pixels
+    float ssilvbThickness = 1.5f;      // assumed thickness of every depth sample (m)
+    float ssilvbIntensity = 1.0f;      // scale of the gathered indirect light (1 = physical)
+    float ssilvbMaxLuminance = 32.0f;  // per-sample radiance clamp, pre-exposed (fireflies, feedback)
+    bool ssr = true;
+    float ssrRoughnessCutoff = 0.6f;   // above: environment only (fades out from 0.75 x cutoff)
+    float ssrThickness = 0.3f;         // hit acceptance: view-space distance to the depth surface (m)
+    uint32_t ssrMaxIterations = 64;    // Hi-Z traversal steps per ray
+    bool temporal = true;              // temporal accumulation of both signals
+    bool denoise = true;               // spatial filter of the SSILVB signal
+};
+
 struct RenderSettings {
     RenderMode renderMode = RenderMode::Raster;
     DebugView debugView = DebugView::Lit;
     ShadingModel shadingModel = ShadingModel::Pbr; // falls back to Legacy if PBR is unavailable
     bool wireframe = false;
     bool frustumCulling = true;
+    bool drawTransparent = true; // diagnostic: skip alpha-blended draws (G-buffer checks: it holds opaque surfaces only)
     bool useVertexColors = true; // glTF: COLOR_0 multiplies base colour (all white in Sponza)
     // When set, culling uses this view-projection instead of the camera's (frozen frustum).
     const glm::mat4* cullingViewProjection = nullptr;
@@ -315,11 +470,14 @@ struct RenderSettings {
     float exposureEv = 0.0f; // stops; the linear scale is 2^EV
     Tonemapper tonemapper = Tonemapper::Aces;
     bool fxaa = true;
+    CameraOpticsSettings optics;
+    VolumetricSettings volumetrics;
 
     ShadowSettings shadows;
     bool shadowMapPreview = false;
 
     PathTracerSettings pathTracer;
+    HybridSettings hybrid;
     ParallaxSettings parallax;
 
     glm::vec3 clearColor{0.45f, 0.58f, 0.78f}; // background when no sky is drawn
@@ -330,6 +488,9 @@ struct RenderSettings {
     const weather::HydrologyWorker* hydrology = nullptr;
     float sceneGroundLevel = 0.0f; // scene units: height of the main walkable level (cloud altitudes are above it)
     float worldScale = 1.0f;       // scene units per metre
+
+    // Volumetric fire and smoke (fire_renderer.h).
+    fire::FireSettings fire;
 };
 
 struct RenderStats {

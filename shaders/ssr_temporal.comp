@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// SSR temporal accumulation and roughness-aware filtering (full resolution). The signal is
+// premultiplied (rgb = radiance x confidence, a = confidence), so misses average in as "no
+// information" rather than as black.
+// - Spatial: rough surfaces take the 3x3 mean of this frame's rays (their lobe is wide anyway);
+//   near-mirror surfaces keep their own ray.
+// - Temporal: last frame's result, reprojected with the surface's motion (an approximation for
+//   reflections: the reflected image moves with parallax of its own), rejected on disocclusion,
+//   clamped into this frame's 3x3 neighbourhood (mean +- 1.25 sigma) against ghosting. Mirrors
+//   blend fast (less smearing), rough surfaces slowly (less noise).
+
+#include "ssl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = SSL_SET, binding = 24) uniform sampler2D rawReflection;
+layout(set = SSL_SET, binding = 25) uniform sampler2D historyReflection; // bilinear
+layout(set = SSL_SET, binding = 26, rgba16f) uniform writeonly image2D outReflection;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(ssl.screen.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    float depth = texelFetch(sslDepth, p, 0).r;
+    float roughness = texelFetch(sslNormal, p, 0).z;
+    if (depth >= 1.0 || roughness >= ssl.ssrParams.x || (ssl.frameInfo.y & SSL_FLAG_SSR) == 0u) {
+        imageStore(outReflection, p, vec4(0.0));
+        return;
+    }
+    vec4 centre = texelFetch(rawReflection, p, 0);
+    vec4 m1 = vec4(0.0), m2 = vec4(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec4 s = texelFetch(rawReflection, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0);
+            m1 += s;
+            m2 += s * s;
+        }
+    }
+    m1 /= 9.0;
+    vec4 sigma = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
+    vec4 current = mix(centre, m1, smoothstep(0.1, 0.4, roughness));
+
+    vec4 result = current;
+    if ((ssl.frameInfo.y & SSL_FLAG_TEMPORAL) != 0u && sslHistory()) {
+        vec2 uv = (vec2(p) + 0.5) * ssl.screen.zw;
+        vec2 prevUv = uv + texelFetch(sslMotion, p, 0).xy;
+        if (historyMatches(worldPositionAt(uv, depth), prevUv, 0.05)) {
+            vec4 history = textureLod(historyReflection, prevUv, 0.0);
+            history.rgb *= ssl.exposure.z;
+            history = clamp(history, m1 - 1.25 * sigma, m1 + 1.25 * sigma);
+            float alpha = mix(0.2, 0.06, clamp(roughness / max(ssl.ssrParams.x, 1e-3), 0.0, 1.0));
+            result = mix(history, current, alpha);
+        }
+    }
+    imageStore(outReflection, p, max(result, vec4(0.0)));
+}

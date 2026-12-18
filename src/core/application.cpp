@@ -6,6 +6,7 @@
 #include "debug/cpu_profiler.h"
 #include "debug/debug_draw.h"
 #include "renderer/brdf_validation.h"
+#include "renderer/ray_reconstruction.h"
 #include "scene/scene.h"
 #include "scene/scene_loader.h"
 
@@ -70,6 +71,7 @@ Application::Application(const AppOptions& options)
     if (options.debugDraw) m_sceneDebugDraw = *options.debugDraw;
     for (const auto& apply : options.renderOverrides) apply(m_settings);
     initWeather();
+    initFire();
     m_overlay.mode = static_cast<dbg::PerformanceOverlay::Mode>(std::clamp(m_overlayMode, 0, 2));
     if (!gfx::kPbrAvailable) m_settings.shadingModel = gfx::ShadingModel::Legacy;
 
@@ -85,6 +87,13 @@ Application::Application(const AppOptions& options)
     contextDesc.preferredGpuIndex = options.gpuIndex;
     contextDesc.enableRayTracing = options.rayTracing;
     contextDesc.enableInvocationReorder = options.invocationReorder;
+    // DLSS Ray Reconstruction (NGX) needs a few instance / device extensions, enabled where offered.
+    if (options.rayTracing) {
+        contextDesc.extraInstanceExtensions = gfx::RayReconstruction::requiredInstanceExtensions();
+        contextDesc.extraDeviceExtensions = [](VkInstance instance, VkPhysicalDevice physicalDevice) {
+            return gfx::RayReconstruction::requiredDeviceExtensions(instance, physicalDevice);
+        };
+    }
     // The validation layer built by vcpkg is copied next to the executable by the build.
     if (std::filesystem::exists(options.executableDirectory / "VkLayer_khronos_validation.json"))
         contextDesc.layerSearchPath = options.executableDirectory.string();
@@ -263,11 +272,12 @@ void Application::writeTrail(int renderedFrames, double frameSeconds) {
         "coverage {:.2f} | frame avg {:.1f} ms, GPU {:.1f} ms, slowest submit-to-present {:.0f} ms | VRAM {:.0f} / {:.0f} MiB | "
         "validation {} | log errors {} | {}",
         renderedFrames, m_scenePath.filename().string(),
-        m_settings.renderMode == gfx::RenderMode::PathTraced ? "path-traced" : "raster", extent.width, extent.height,
+        m_settings.renderMode == gfx::RenderMode::PathTraced ? "path-traced" : m_settings.renderMode == gfx::RenderMode::Hybrid ? "hybrid" : "raster", extent.width, extent.height,
         m_renderer->vsync() ? "on" : "off", m_settings.pathTracer.samplesPerFrame, m_settings.pathTracer.maxBounces,
         m_settings.renderMode != gfx::RenderMode::PathTraced ? "inactive" :
             !gfx::PathTracer::usesReconstruction(m_settings.pathTracer, m_settings.debugView) ? "reference accumulation" :
-            gfx::denoiserBackendName(gfx::DenoiserBackend::Custom),
+            gfx::denoiserBackendName(m_renderer->pathTracer().rayReconstructionActive() ? gfx::DenoiserBackend::DlssRayReconstruction :
+                                                                                       gfx::DenoiserBackend::Custom),
         weatherOn ? "on" : "off", weatherOn ? f.rainIntensity : 0.0f,
         weatherOn ? f.snowIntensity : 0.0f, weatherOn ? f.params.cloudCoverage : 0.0f, cpu.averageFrameMs(),
         m_renderer->gpuProfiler().averageFrameMs(), m_worstFrameSeconds * 1000.0, memory.usedBytes / 1048576.0,
@@ -311,6 +321,10 @@ void Application::guardGpuOverload(double frameSeconds) {
         m_sceneStatus = "GPU OVERLOAD GUARD: three frames in a row took over 1 s - switched from the path tracer to the rasterizer "
                         "(press T to switch back; lower the resolution, samples or bounces first)";
         LOG_ERROR("gpu", "{}", m_sceneStatus);
+    } else if (m_settings.fire.enabled && !m_fireEmitters.empty()) {
+        m_settings.fire.enabled = false;
+        m_sceneStatus = "GPU OVERLOAD GUARD: frames still took over 1 s in the rasterizer - fire switched off (F10 > Fire)";
+        LOG_ERROR("gpu", "{}", m_sceneStatus);
     } else if (m_settings.weather.enabled) {
         m_settings.weather.enabled = false;
         m_overloadStage = 2;
@@ -339,6 +353,22 @@ Application::~Application() {
 // Settings
 // ---------------------------------------------------------------------------------------------
 
+// The dust the light shafts hang in (volumetric_lighting.h): the game's rooms, or the whole scene.
+void Application::updateDustVolumes() {
+    gfx::VolumetricSettings& v = m_settings.volumetrics;
+    v.volumeCount = 0;
+    if (!v.sceneDust || v.sceneDustDensity <= 0.0f || !m_collision.valid()) return;
+    const core::AABB bounds = m_collision.bounds();
+    const glm::vec3 size = bounds.extent() / std::max(m_worldScale, 1e-4f);
+    if (std::max(size.x, size.z) > 150.0f) return; // a landscape: the weather's air and the haze cover that
+    gfx::DustVolume& d = v.volumes[v.volumeCount++];
+    d = {};
+    d.min = bounds.min;
+    d.max = bounds.max;
+    d.density = v.sceneDustDensity;
+    d.enclosedOnly = v.sceneDustEnclosedOnly;
+}
+
 void Application::registerSettings() {
     SettingsFile& f = m_settingsFile;
     gfx::RenderSettings& s = m_settings;
@@ -351,6 +381,45 @@ void Application::registerSettings() {
     f.add("render.exposure_ev", &s.exposureEv, -10.0f, 10.0f);
     f.addEnum("render.tonemapper", &s.tonemapper, static_cast<uint32_t>(gfx::Tonemapper::Count));
     f.add("render.clear_color", &s.clearColor);
+    f.add("volumetrics.enabled", &s.volumetrics.enabled);
+    f.addEnum("volumetrics.quality", &s.volumetrics.quality, static_cast<uint32_t>(gfx::VolumetricQuality::Count));
+    f.add("volumetrics.resolution_divisor", &s.volumetrics.resolutionDivisor, 1u, 4u);
+    f.add("volumetrics.dust_samples", &s.volumetrics.dustSamples, 0u, 128u);
+    f.add("volumetrics.air_samples", &s.volumetrics.airSamples, 0u, 64u);
+    f.add("volumetrics.lamp_samples", &s.volumetrics.lampSamples, 0u, 8u);
+    f.add("volumetrics.sky_samples", &s.volumetrics.skySamples, 0u, 8u);
+    f.add("volumetrics.filter_passes", &s.volumetrics.filterPasses, 0u, 4u);
+    f.add("volumetrics.density", &s.volumetrics.density, 0.0f, 20.0f);
+    f.add("volumetrics.albedo", &s.volumetrics.albedo, 0.0f, 1.0f);
+    f.add("volumetrics.anisotropy", &s.volumetrics.anisotropy, -0.95f, 0.95f);
+    f.add("volumetrics.sun_intensity", &s.volumetrics.sunIntensity, 0.0f, 20.0f);
+    f.add("volumetrics.lamp_intensity", &s.volumetrics.lampIntensity, 0.0f, 20.0f);
+    f.add("volumetrics.sky_intensity", &s.volumetrics.skyIntensity, 0.0f, 20.0f);
+    f.add("volumetrics.density_variation", &s.volumetrics.densityVariation, 0.0f, 1.0f);
+    f.add("volumetrics.haze", &s.volumetrics.haze, 0.0f, 1.0f);
+    f.add("volumetrics.weather_air", &s.volumetrics.weatherAir);
+    f.add("volumetrics.range", &s.volumetrics.range, 1.0f, 1000.0f);
+    f.add("volumetrics.temporal", &s.volumetrics.temporal);
+    f.add("volumetrics.history_frames", &s.volumetrics.historyFrames, 1u, 128u);
+    f.add("volumetrics.scene_dust", &s.volumetrics.sceneDust);
+    f.add("volumetrics.scene_dust_density", &s.volumetrics.sceneDustDensity, 0.0f, 1.0f);
+    f.add("volumetrics.scene_dust_enclosed_only", &s.volumetrics.sceneDustEnclosedOnly);
+    f.add("optics.enabled", &s.optics.enabled);
+    f.add("optics.bloom", &s.optics.bloom);
+    f.add("optics.bloom_strength", &s.optics.bloomStrength, 0.0f, 1.0f);
+    f.add("optics.bloom_scatter", &s.optics.bloomScatter, 0.0f, 1.0f);
+    f.add("optics.lens_flare", &s.optics.lensFlare);
+    f.add("optics.ghost_intensity", &s.optics.ghostIntensity, 0.0f, 20.0f);
+    f.add("optics.starburst", &s.optics.starburst, 0.0f, 20.0f);
+    f.add("optics.lens_coating", &s.optics.lensCoating, 0u, 2u);
+    f.add("optics.f_number", &s.optics.fNumber, 2.0f, 32.0f);
+    f.add("optics.aperture_blades", &s.optics.apertureBlades, 3u, 16u);
+    f.add("optics.aperture_rotation", &s.optics.apertureRotation, -4.0f, 4.0f);
+    f.add("optics.blade_curvature", &s.optics.bladeCurvature, 0.0f, 1.0f);
+    f.add("optics.vignette", &s.optics.vignette, 0.0f, 1.0f);
+    f.add("optics.chromatic_aberration", &s.optics.chromaticAberration, 0.0f, 10.0f);
+    f.add("optics.film_grain", &s.optics.filmGrain, 0.0f, 4.0f);
+    f.add("optics.white_balance", &s.optics.whiteBalance, 1800.0f, 15000.0f);
     f.add("sun.use_scene_direction", &s.useSceneSunDirection);
     f.add("sun.direction", &s.sunDirection);
     f.add("sun.color", &s.sunColor);
@@ -393,6 +462,27 @@ void Application::registerSettings() {
     f.add("weather.moon", &s.weather.moon);
     f.add("weather.night_vision", &s.weather.nightVision);
     f.add("weather.audio_volume", &m_weatherAudioVolume, 0.0f, 2.0f);
+    // Volumetric fire (its emitters are saved per scene: application_fire.cpp). The preset comes
+    // first; the individual values below it override it.
+    f.add("fire.enabled", &s.fire.enabled);
+    f.addEnum("fire.quality", &s.fire.quality, static_cast<uint32_t>(fire::FireQuality::Count));
+    f.add("fire.render_divisor", &s.fire.renderDivisor, 1u, 2u);
+    f.add("fire.max_steps", &s.fire.maxSteps, 16u, 1024u);
+    f.add("fire.step_voxels", &s.fire.stepVoxels, 0.1f, 4.0f);
+    f.add("fire.light_grid", &s.fire.lightGrid, 16u, 128u);
+    f.add("fire.light_steps", &s.fire.lightSteps, 4u, 64u);
+    f.add("fire.sim_resolution", &s.fire.simResolution, 32u, 384u);
+    f.add("fire.pressure_iterations", &s.fire.pressureIterations, 8u, 160u);
+    f.add("fire.sim_substeps", &s.fire.simSubsteps, 1u, 4u);
+    f.add("fire.shadow_ray_steps", &s.fire.shadowRaySteps, 4u, 64u);
+    f.add("fire.light_scene", &s.fire.lightScene);
+    f.add("fire.smoke_shadows", &s.fire.castSmokeShadows);
+    f.add("fire.temporal", &s.fire.temporal);
+    f.add("fire.denoise", &s.fire.denoise);
+    f.add("fire.distortion", &s.fire.distortion);
+    f.add("fire.history_blend", &s.fire.historyBlend, 0.0f, 0.98f);
+    f.add("fire.stream_budget_mib", &s.fire.streamBudgetMiB, 64u, 4000u);
+    f.add("fire.stream_ahead", &s.fire.streamAhead, 1u, 64u);
     f.add("ui.overlay_mode", &m_overlayMode, 0, 2);
     f.add("ui.developer_ui_visible", &m_uiVisibleSetting);
     f.add("debug.scene_draw", &m_sceneDebugDraw);
@@ -426,6 +516,8 @@ void Application::registerSettings() {
     f.add("pathtracer.roulette_start_bounce", &s.pathTracer.rouletteStartBounce, 0u, 64u);
     gfx::DenoiserSettings& d = s.pathTracer.denoiser;
     f.addEnum("denoiser.backend", &d.backend, static_cast<uint32_t>(gfx::DenoiserBackend::Count));
+    f.add("denoiser.rr_preset", &d.rrPreset, 0u, 6u);
+    f.add("denoiser.rr_render_scale", &d.rrRenderScale, 0.333f, 1.0f);
     f.add("denoiser.specular_signal", &d.specularSignal);
     f.add("denoiser.halton_jitter", &d.haltonJitter);
     f.add("denoiser.spatial", &d.spatial);
@@ -846,8 +938,10 @@ void Application::handleInput(float dt) {
                                           std::format("screenshot_{:03}.png", m_screenshotCounter++));
         }
         if (m_window.keyPressed(GLFW_KEY_T)) {
-            m_settings.renderMode = m_settings.renderMode == gfx::RenderMode::PathTraced ? gfx::RenderMode::Raster
-                                                                                         : gfx::RenderMode::PathTraced;
+            // Raster -> Hybrid -> Path tracing -> Raster.
+            m_settings.renderMode = m_settings.renderMode == gfx::RenderMode::Raster   ? gfx::RenderMode::Hybrid
+                                    : m_settings.renderMode == gfx::RenderMode::Hybrid ? gfx::RenderMode::PathTraced
+                                                                                       : gfx::RenderMode::Raster;
             LOG_INFO("app", "Renderer: {}{}", gfx::renderModeName(m_settings.renderMode),
                      m_settings.renderMode == gfx::RenderMode::PathTraced && !m_renderer->rayTracingAvailable()
                          ? " (unavailable: no hardware ray tracing, rasterizing instead)"
@@ -1041,12 +1135,17 @@ void Application::buildOverlay() {
         data.blasCount = as.blasCount;
         const gfx::DenoiserStats& ds = m_renderer->pathTracer().denoiserStats();
         const gfx::PathTracer& tracer = m_renderer->pathTracer();
-        if (ds.valid && tracer.reconstructing()) {
+        if (ds.valid && tracer.reconstructing() && !tracer.rayReconstructionActive()) {
             data.raysPerPixel = ds.raysPerPixel;
             data.historyReused = ds.surfacePixels ? static_cast<double>(ds.reusedPixels) / ds.surfacePixels : 0.0;
         }
         if (tracer.reconstructing())
-            data.reconstruction = "custom denoiser";
+            data.reconstruction = tracer.rayReconstructionActive()
+                                      ? std::format("DLSS Ray Reconstruction (preset {})",
+                                                    m_settings.pathTracer.denoiser.rrPreset == 0
+                                                        ? std::string("driver default")
+                                                        : std::string(1, char('A' + m_settings.pathTracer.denoiser.rrPreset - 1)))
+                                      : std::string("custom denoiser");
     }
     data.debugViewFallback = !gfx::debugViewSupported(m_settings.debugView, data.renderStats.pathTraced);
 
@@ -1065,6 +1164,11 @@ void Application::selfTestStep(int frame) {
     // each step must still run exactly once.
     if (frame == m_selfTestLastFrame) return;
     m_selfTestLastFrame = frame;
+    // Up to frame 1080 the checks exercise the custom denoiser (several steps reset the path
+    // tracer settings to their defaults, whose backend is DLSS-RR); DLSS-RR is checked after.
+    if (frame < 1080) m_settings.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom;
+    // Its dust drifts and its samples change every frame; the image comparisons are about the path tracer.
+    if (frame < 1126) m_settings.volumetrics.enabled = false;
 
     const auto step = [frame](int at, const char* what) {
         if (frame != at) return false;
@@ -1075,6 +1179,8 @@ void Application::selfTestStep(int frame) {
     const std::filesystem::path shots = m_options.executableDirectory / "screenshots";
 
     if (step(10, "full overlay, scene debug draw, cascade bounds, light ranges, developer UI")) {
+        // The checks up to frame 1076 exercise the custom denoiser; DLSS Ray Reconstruction
+        // (the default where available) is checked from frame 1080 on.
         m_settings.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom;
         m_overlay.mode = dbg::PerformanceOverlay::Mode::Full;
         m_sceneDebugDraw = true;
@@ -1731,6 +1837,7 @@ void Application::selfTestPhase4(int frame) {
         m_settings.pathTracer.environmentNee = true;
         m_settings.pathTracer.denoiser.quality = gfx::DenoiserQuality::High;
         m_settings.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom;
+        m_settings.pathTracer.denoiser.rrPreset = 5;
         m_settings.pathTracer.denoiser.specularSignal = true;
         m_settingsFile.save(file);
         m_settings.pathTracer = gfx::PathTracerSettings{};
@@ -1739,8 +1846,8 @@ void Application::selfTestPhase4(int frame) {
         expect(loaded && pt.denoiser.historyCap == 77 && pt.denoiser.phiColor == 6.5f &&
                    pt.lightSampling == gfx::LightSampling::Uniform && pt.environmentNee &&
                    pt.denoiser.quality == gfx::DenoiserQuality::High && pt.denoiser.backend == gfx::DenoiserBackend::Custom &&
-                   pt.denoiser.specularSignal,
-               std::format("denoiser (incl. backend) and light sampling settings persisted ({} settings)",
+                   pt.denoiser.rrPreset == 5 && pt.denoiser.specularSignal,
+               std::format("denoiser (incl. backend, DLSS-RR preset) and light sampling settings persisted ({} settings)",
                            m_settingsFile.size()));
         std::error_code ec;
         std::filesystem::remove(file, ec);
@@ -1751,21 +1858,61 @@ void Application::selfTestPhase4(int frame) {
     if (step(1070, "back to rasterization")) m_settings.renderMode = gfx::RenderMode::Raster;
     if (step(1076, "rasterizer restored")) expect(!stats.pathTraced && stats.drawCalls > 0, "scene pass renders again");
 
-    // --- path tracing with the default backend ---------------------------------------------------
+    // --- DLSS Ray Reconstruction (Phase 6) -------------------------------------------------------
     const gfx::PathTracer& tracer = m_renderer->pathTracer();
-    if (step(1080, "path tracing with the default denoiser")) {
+    const bool rr = tracer.rayReconstructionAvailable();
+    if (step(1080, "path tracing with DLSS Ray Reconstruction (default backend)")) {
         m_settings.renderMode = gfx::RenderMode::PathTraced;
         m_settings.debugView = gfx::DebugView::Lit;
         m_settings.pathTracer = gfx::PathTracerSettings{};
+        if (!rr) LOG_INFO("selftest", "  info: DLSS-RR unavailable ({}): the custom denoiser runs instead", tracer.rayReconstructionStatus());
     }
-    if (step(1090, "HDR readback of the reconstructed image")) m_renderer->requestHdrReadback();
-    if (step(1092, "default reconstruction active and its image sane")) {
+    if (step(1090, "HDR readback of the DLSS-RR image")) m_renderer->requestHdrReadback();
+    if (step(1092, "DLSS-RR active and its image sane")) {
         const dbg::HdrImage& image = m_renderer->hdrReadback();
         const double mean = image.valid() ? dbg::meanLuminance(image) : 0.0;
-        expect(std::isfinite(mean) && mean > 1e-4, std::format("path-traced image with default settings is finite and lit (mean {:.4f})", mean));
-        expect(tracer.reconstructing(), "default settings reconstruct with the custom denoiser");
+        expect(std::isfinite(mean) && mean > 1e-4, std::format("path-traced image after the backend switch is finite and lit (mean {:.4f})", mean));
+        if (rr)
+            expect(tracer.rayReconstructionActive() && m_renderer->gpuProfiler().averageMs("DLSS Ray Reconstruction") > 0.0f,
+                   std::format("DLSS-RR evaluates every frame ({:.2f} ms)", m_renderer->gpuProfiler().averageMs("DLSS Ray Reconstruction")));
+        else
+            expect(!tracer.rayReconstructionActive() && tracer.reconstructing(), "custom denoiser stands in for unavailable DLSS-RR");
     }
+    if (step(1094, "DLSS-RR preset E (feature recreated)")) m_settings.pathTracer.denoiser.rrPreset = 5;
+    if (step(1100, "preset change")) expect(!rr || tracer.rayReconstructionActive(), "DLSS-RR still active after recreating the feature");
+    if (step(1102, "custom-denoiser debug view under DLSS-RR")) m_settings.debugView = gfx::DebugView::DenoiseRaw;
+    if (step(1106, "custom view check")) {
+        expect(!tracer.rayReconstructionActive() && tracer.reconstructing(), "the custom denoiser's own views use the custom path");
+        m_settings.debugView = gfx::DebugView::Lit;
+    }
+    if (step(1110, "back to DLSS-RR")) expect(!rr || tracer.rayReconstructionActive(), "lit view returns to DLSS-RR");
+    if (step(1112, "custom backend selected")) m_settings.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom;
+    if (step(1118, "custom backend check")) expect(!tracer.rayReconstructionActive() && tracer.reconstructing(), "custom backend runs when selected");
     if (step(1120, "back to rasterization")) m_settings.renderMode = gfx::RenderMode::Raster;
+    // Volumetric lighting: every preset in both render modes, full resolution, off, and back on.
+    gfx::VolumetricSettings& v = m_settings.volumetrics;
+    for (int i = 0; i < 8; ++i)
+        if (frame == 1126 + 6 * i) {
+            m_settings.renderMode = i % 2 ? gfx::RenderMode::PathTraced : gfx::RenderMode::Raster;
+            v.enabled = true;
+            v.quality = static_cast<gfx::VolumetricQuality>(i / 2);
+            LOG_INFO("selftest", "frame {}: volumetric lighting {}, {}", frame, gfx::volumetricQualityName(v.quality), i % 2 ? "path traced" : "rasterized");
+        }
+    if (step(1174, "volumetric lighting at full resolution, then a resize")) {
+        v.quality = gfx::VolumetricQuality::Custom;
+        v.resolutionDivisor = 1;
+    }
+    if (step(1180, "resize to 1600x900")) m_window.setSize(1600, 900);
+    if (step(1190, "volumetric lighting off")) {
+        m_selfTestVolumetricBytes = m_renderer->memoryBreakdown().renderTargets;
+        v.enabled = false;
+    }
+    if (step(1200, "volumetric lighting off: check")) {
+        const uint64_t now = m_renderer->memoryBreakdown().renderTargets;
+        expect(now < m_selfTestVolumetricBytes, std::format("its images are freed: {:.1f} MiB less", (static_cast<double>(m_selfTestVolumetricBytes) - static_cast<double>(now)) / 1048576.0));
+        v = gfx::VolumetricSettings{};
+        m_settings.renderMode = gfx::RenderMode::Raster;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1874,6 +2021,7 @@ void Application::accumulateBenchmark() {
     const prof::CpuFrame& frame = cpu.lastFrame();
     ++m_bench.frames;
     m_bench.frameMs += frame.frameMs;
+    m_bench.frameSamples.push_back(frame.frameMs);
     for (const prof::CpuThreadFrame& thread : frame.threads)
         if (thread.name == "main") m_bench.cpuWorkMs += std::max(thread.totalMs - thread.idleMs, 0.0f);
 
@@ -1881,10 +2029,13 @@ void Application::accumulateBenchmark() {
     if (!gpu.results().empty()) {
         m_bench.gpuMs += gpu.frameMs();
         ++m_bench.gpuFrames;
+        m_bench.gpuSamples.push_back(static_cast<float>(gpu.frameMs()));
+        auto& framePasses = m_bench.gpuPassSamples.emplace_back();
         for (const prof::GpuScopeResult& result : gpu.results()) {
             auto& pass = m_bench.passes[result.name];
             pass.first += result.ms;
             ++pass.second;
+            framePasses.emplace_back(result.name, static_cast<float>(result.ms));
         }
     }
 }
@@ -1961,12 +2112,71 @@ void Application::logBenchmark() {
     for (const auto& [name, sum] : m_bench.passes)
         passes += std::format("{}={:.3f} ", name, sum.first / std::max(sum.second, 1u));
     LOG_INFO("bench", "BENCHMARK GPU passes (ms): {}", passes);
+    // Distribution of frame times: percentiles and the 1 % low (average fps of the slowest 1 % of
+    // frames), for the CPU-side frame time (what the user sees) and the GPU time.
+    const auto distribution = [](std::vector<float> samples) {
+        if (samples.empty()) return std::string("n/a");
+        std::sort(samples.begin(), samples.end());
+        const auto pct = [&](double p) {
+            const size_t i = std::min(samples.size() - 1, static_cast<size_t>(p * static_cast<double>(samples.size() - 1) + 0.5));
+            return samples[i];
+        };
+        const size_t worst = std::max<size_t>(1, samples.size() / 100);
+        double worstSum = 0.0;
+        for (size_t i = samples.size() - worst; i < samples.size(); ++i) worstSum += samples[i];
+        const double worstMs = worstSum / static_cast<double>(worst);
+        return std::format("p50 {:.2f} p90 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f} ms, 1% low {:.1f} fps", pct(0.5), pct(0.9),
+                           pct(0.95), pct(0.99), samples.back(), worstMs > 0.0 ? 1000.0 / worstMs : 0.0);
+    };
+    LOG_INFO("bench", "BENCHMARK frame time distribution: {}", distribution(m_bench.frameSamples));
+    LOG_INFO("bench", "BENCHMARK GPU time distribution: {}", distribution(m_bench.gpuSamples));
+    // Hitches: measured frames whose GPU time exceeds the median by 30 % (index within the
+    // measured window), to tell periodic spikes from one-off ones.
+    if (!m_bench.gpuSamples.empty()) {
+        std::vector<float> sorted = m_bench.gpuSamples;
+        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+        const float median = sorted[sorted.size() / 2];
+        std::string spikes;
+        uint32_t count = 0;
+        for (size_t i = 0; i < m_bench.gpuSamples.size(); ++i) {
+            if (m_bench.gpuSamples[i] <= median * 1.3f) continue;
+            if (++count <= 24) spikes += std::format("{}{}:{:.2f}", spikes.empty() ? "" : " ", i, m_bench.gpuSamples[i]);
+        }
+        LOG_INFO("bench", "BENCHMARK GPU hitches (> 1.3 x median {:.2f} ms): {} of {} frames{}{}", median, count,
+                 m_bench.gpuSamples.size(), count ? " - frame:ms " : "", spikes);
+        // Which passes grew on the hitch frames: mean pass time over hitch frames against the
+        // pass's mean over the run, largest increases first.
+        if (count > 0 && m_bench.gpuPassSamples.size() == m_bench.gpuSamples.size()) {
+            std::map<std::string, std::pair<double, uint32_t>> hitchPasses;
+            for (size_t i = 0; i < m_bench.gpuSamples.size(); ++i) {
+                if (m_bench.gpuSamples[i] <= median * 1.3f) continue;
+                for (const auto& [name, ms] : m_bench.gpuPassSamples[i]) {
+                    auto& entry = hitchPasses[name];
+                    entry.first += ms;
+                    ++entry.second;
+                }
+            }
+            std::vector<std::pair<double, std::string>> growth;
+            for (const auto& [name, entry] : hitchPasses) {
+                const auto it = m_bench.passes.find(name);
+                if (it == m_bench.passes.end() || it->second.second == 0) continue;
+                const double runMean = it->second.first / it->second.second;
+                growth.emplace_back(entry.first / entry.second - runMean, name);
+            }
+            std::sort(growth.begin(), growth.end(), std::greater<>());
+            std::string text;
+            for (size_t i = 0; i < std::min<size_t>(growth.size(), 6); ++i)
+                text += std::format("{}{} {:+.2f}", i ? ", " : "", growth[i].second, growth[i].first);
+            LOG_INFO("bench", "BENCHMARK hitch passes (ms above run mean): {}", text);
+        }
+    }
     LOG_INFO("bench", "BENCHMARK memory: process {:.0f} MiB of {:.0f} MiB budget, renderer {:.0f} MiB (textures {:.0f}, "
              "geometry {:.0f}, shadow maps {:.0f}, environment {:.0f}, render targets {:.0f}, acceleration structures "
-             "{:.0f}, path tracer {:.0f})",
+             "{:.0f}, path tracer {:.0f}, fire {:.0f})",
              mib(memory.usedBytes), mib(memory.budgetBytes), mib(memory.allocatedBytes), mib(breakdown.textures),
              mib(breakdown.geometry), mib(breakdown.shadowMaps), mib(breakdown.environment),
-             mib(breakdown.renderTargets), mib(breakdown.accelerationStructures), mib(breakdown.pathTracer));
+             mib(breakdown.renderTargets), mib(breakdown.accelerationStructures), mib(breakdown.pathTracer),
+             mib(breakdown.fire));
     if (const gfx::DenoiserStats& ds = m_renderer->pathTracer().denoiserStats(); ds.valid && stats.pathTraced)
         LOG_INFO("bench", "BENCHMARK denoiser: history reused for {:.2f} % of surface pixels, mean history {:.1f} frames",
                  100.0 * ds.reusedPixels / ds.surfacePixels, ds.meanHistory);
@@ -2087,12 +2297,14 @@ int Application::run() {
                 if (m_options.exploreTest) exploreTestStep(renderedFrames);
                 if (m_options.ptAudit) ptAuditStep(renderedFrames);
                 if (m_options.glassTest) glassTestStep(renderedFrames);
+                if (m_options.historyTest) historyTestStep(renderedFrames);
                 if (!m_options.qualityPath.empty()) qualityBenchStep(renderedFrames);
                 handleInput(dt);
                 {
                     CPU_PROFILE_SCOPE("Weather");
                     updateWeather(m_options.exploreTest ? 1.0f / 60.0f : dt);
                 }
+                updateFire(dt);
                 // Scripted camera motion (repeatable temporal reconstruction tests and benchmarks).
                 if (m_options.cameraPanPerFrame != 0.0f) m_camera.yaw += m_options.cameraPanPerFrame;
                 if (m_options.cameraDollyPerFrame != 0.0f)
@@ -2116,6 +2328,7 @@ int Application::run() {
                 debugDraw.beginFrame(view.projection * view.view,
                                      glm::vec2(static_cast<float>(extent.width), static_cast<float>(extent.height)), dt);
                 if (m_options.selfTest) selfTestStep(renderedFrames);
+                updateDustVolumes();
                 if (m_options.alphaTest) alphaTestStep(renderedFrames);
                 if (!m_options.measure.empty() && !m_measureStarted && renderedFrames >= 90) {
                     m_measureStarted = true;

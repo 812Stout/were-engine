@@ -1,0 +1,4 @@
+static low: STABILITY 60 frame pairs: mean relative luminance change 0.00078, max 0.00120
+static high: STABILITY 60 frame pairs: mean relative luminance change 0.00061, max 0.00103
+pan low: STABILITY 60 frame pairs: mean relative luminance change 0.00290, max 0.00321
+pan high: STABILITY 60 frame pairs: mean relative luminance change 0.00284, max 0.00319

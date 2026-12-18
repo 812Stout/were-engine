@@ -1,0 +1,28 @@
+# Fires of the demonstration scene (see src/fire/fire_params.cpp for every key).
+[emitter]
+name = campfire
+position = 0 0.04 0
+size = 2 3.6 2
+burner_radius = 0.34
+fuel_rate = 1
+smoke_yield = 0.35
+
+[emitter]
+name = barrel
+position = 4.2 0.62 -1.6
+size = 2.4 2.6 2.4
+burner_radius = 0.2
+fuel_rate = 1
+smoke_yield = 1.5
+smoke_albedo = 0.3 0.28 0.26
+seed = 7
+
+[emitter]
+name = torch
+position = -3.9 2.02 -3.7
+size = 0.7 1.4 0.7
+burner_radius = 0.06
+burn_rate = 4
+soot_absorption = 14
+smoke_yield = 0.2
+seed = 3

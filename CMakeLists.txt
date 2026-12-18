@@ -9,7 +9,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # Development builds: validation layers, assertions and the debug tooling default to on.
 option(SPONZA_DEV_BUILD "Enable Vulkan validation, assertions and debug tooling by default" ON)
 option(SPONZA_ENABLE_PROFILING "Compile in the CPU/GPU profilers" ON)
-set(SPONZA_DEFAULT_SCENE "${CMAKE_SOURCE_DIR}/../main1_sponza/NewSponza_Main_glTF_003.gltf"
+set(SPONZA_DEFAULT_SCENE "${CMAKE_SOURCE_DIR}/assets/test_scenes/fire_demo/fire_demo.gltf"
     CACHE FILEPATH "Scene loaded when --scene is not given")
 
 find_package(VulkanHeaders CONFIG REQUIRED)
@@ -48,11 +48,14 @@ add_executable(sponza_renderer
     src/renderer/gpu_scene.cpp
     src/renderer/acceleration_structures.cpp
     src/renderer/path_tracer.cpp
+    src/renderer/raster_gbuffer.cpp
+    src/renderer/screen_space_lighting.cpp
     src/renderer/rt_compile_guard.cpp
     src/renderer/gpu_breadcrumbs.cpp
     src/core/window_state.cpp
     src/renderer/rt_compile_guard_test.cpp
     src/renderer/denoiser.cpp
+    src/renderer/ray_reconstruction.cpp
     src/renderer/render_safety_test.cpp
     src/renderer/light_sampling.cpp
     src/debug/image_metrics.cpp
@@ -81,6 +84,7 @@ add_executable(sponza_renderer
     src/audio/weather_audio.cpp
     src/weather/weather_params.cpp
     src/weather/atmosphere_model.cpp
+    src/weather/spectral.cpp
     src/weather/cloud_optics.cpp
     src/weather/astronomy.cpp
     src/weather/hydrology.cpp
@@ -88,6 +92,16 @@ add_executable(sponza_renderer
     src/weather/weather_test.cpp
     src/renderer/weather_renderer.cpp
     src/core/application_weather.cpp
+    src/fire/fire_params.cpp
+    src/fire/fire_blackbody.cpp
+    src/fire/vdb_frame.cpp
+    src/fire/vdb_stream.cpp
+    src/fire/fire_test.cpp
+    src/renderer/fire_simulation.cpp
+    src/renderer/fire_renderer.cpp
+    src/renderer/camera_optics.cpp
+    src/renderer/volumetric_lighting.cpp
+    src/core/application_fire.cpp
     # Dear ImGui Vulkan backend, vendored unmodified and compiled against volk (see its README).
     third_party/imgui_backends/imgui_impl_vulkan.cpp
 )
@@ -130,6 +144,54 @@ target_compile_definitions(sponza_renderer PRIVATE
     SPZ_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
+# ---------------------------------------------------------------------------------------------
+# NVIDIA DLSS Ray Reconstruction (optional): the NGX SDK from github.com/NVIDIA/DLSS, used
+# unmodified under the NVIDIA RTX SDKs License (see README). Without it the engine builds and
+# runs with the custom denoiser only.
+# ---------------------------------------------------------------------------------------------
+set(WERE_DLSS_SDK_DIR "${CMAKE_SOURCE_DIR}/sdk_downloads/dlss" CACHE PATH "NVIDIA DLSS SDK (NGX) root")
+set(_ngx_lib "${WERE_DLSS_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+set(_ngx_dll "${WERE_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll")
+if(WIN32 AND EXISTS "${WERE_DLSS_SDK_DIR}/include/nvsdk_ngx_vk.h" AND EXISTS "${_ngx_lib}" AND EXISTS "${_ngx_dll}")
+    message(STATUS "DLSS Ray Reconstruction: NGX SDK found at ${WERE_DLSS_SDK_DIR}")
+    target_compile_definitions(sponza_renderer PRIVATE WERE_HAS_DLSS=1)
+    target_include_directories(sponza_renderer SYSTEM PRIVATE "${WERE_DLSS_SDK_DIR}/include")
+    # nvsdk_ngx_d: dynamic CRT (/MD), matching both presets.
+    target_link_libraries(sponza_renderer PRIVATE "${_ngx_lib}" advapi32)
+    target_link_options(sponza_renderer PRIVATE /ignore:4099) # the SDK library ships without PDBs
+    add_custom_command(TARGET sponza_renderer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_ngx_dll}" "$<TARGET_FILE_DIR:sponza_renderer>"
+        COMMENT "Copying nvngx_dlssd.dll (DLSS Ray Reconstruction) next to the executable"
+        VERBATIM)
+else()
+    message(STATUS "DLSS Ray Reconstruction: NGX SDK not found (WERE_DLSS_SDK_DIR=${WERE_DLSS_SDK_DIR}); custom denoiser only")
+    target_compile_definitions(sponza_renderer PRIVATE WERE_HAS_DLSS=0)
+endif()
+
+# ---------------------------------------------------------------------------------------------
+# Volumetric fire: OpenVDB reads .vdb sequences (Blender, Houdini), NanoVDB (vendored, header only)
+# is the GPU format. Without OpenVDB the engine still renders its own fire simulations.
+# ---------------------------------------------------------------------------------------------
+target_include_directories(sponza_renderer SYSTEM PRIVATE third_party/nanovdb)
+list(APPEND CMAKE_MODULE_PATH "${_vcpkg_prefix}/share/openvdb")
+find_package(OpenVDB QUIET)
+if(TARGET OpenVDB::openvdb)
+    message(STATUS "Volumetric fire: OpenVDB found, .vdb sequences supported")
+    target_compile_definitions(sponza_renderer PRIVATE WERE_HAS_OPENVDB=1)
+    target_link_libraries(sponza_renderer PRIVATE OpenVDB::openvdb)
+    # OpenVDB's find module names blosc without its target: a static build then lacks the library.
+    find_package(blosc CONFIG QUIET)
+    if(TARGET blosc_static)
+        target_link_libraries(sponza_renderer PRIVATE blosc_static)
+    endif()
+    if(MSVC)
+        set_source_files_properties(src/fire/vdb_frame.cpp PROPERTIES COMPILE_OPTIONS "/bigobj;/wd4146;/wd4996")
+    endif()
+else()
+    message(STATUS "Volumetric fire: OpenVDB not found; .vdb sequences are not supported by this build")
+    target_compile_definitions(sponza_renderer PRIVATE WERE_HAS_OPENVDB=0)
+endif()
+
 if(MSVC)
     target_compile_options(sponza_renderer PRIVATE /W4 /permissive- /utf-8 /MP
         /wd4100   # unreferenced formal parameter
@@ -150,8 +212,20 @@ set(SHADER_SOURCES
     # Path tracing pipeline (hardware ray tracing) and its accumulation pass.
     pathtrace.rgen pathtrace.rchit pathtrace.rahit pathtrace.rmiss pathtrace_shadow.rmiss pt_accumulate.comp
     denoise_temporal.comp denoise_variance.comp denoise_atrous.comp denoise_composite.comp denoise_taa.comp
-    weather_lut.comp weather_noise.comp weather_map.comp cloud_shadow.comp sky_render.comp sky_resolve.comp
-    weather_composite.comp cloud_layer.comp sky_lighting.comp star_splat.comp scene_meter.comp)
+    atmo_transmittance.comp atmo_multiscatter.comp atmo_skyview.comp weather_noise.comp weather_map.comp cloud_shadow.comp sky_render.comp sky_resolve.comp
+    weather_composite.comp cloud_layer.comp sky_lighting.comp star_splat.comp scene_meter.comp
+    # Hybrid renderer: raster G-buffer infrastructure (stage 1).
+    hiz_build.comp gbuffer_debug.comp
+    # Hybrid renderer: screen-space indirect lighting and reflections (stage 2).
+    ssilvb_trace.comp ssilvb_temporal.comp ssilvb_denoise.comp ssr_trace.comp ssr_temporal.comp ssl_resolve.comp
+    # Volumetric fire and smoke.
+    fire_medium.comp fire_cells.comp fire_cdf.comp fire_light.comp fire_march.comp fire_temporal.comp fire_filter.comp
+    fire_composite.comp
+    # Camera optics: bloom, lens flare.
+    optics_down.comp optics_up.comp optics_sun.comp optics_ghost.vert optics_ghost.frag optics_composite.comp
+    # Volumetric lighting: light shafts in dust, haze and the weather's air.
+    volumetric_guide.comp volumetric_enclosure.comp volumetric_trace.comp volumetric_temporal.comp volumetric_filter.comp
+    volumetric_composite.comp)
 
 set(SHADER_OUTPUTS "")
 # compile_shader(<source> <output name> [defines...])
@@ -164,7 +238,8 @@ function(compile_shader shader output)
     add_custom_command(
         OUTPUT "${_out}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}"
-        COMMAND "${GLSLANG_EXECUTABLE}" -V --target-env vulkan1.3 "-I${SHADER_SRC_DIR}" ${_defines}
+        COMMAND "${GLSLANG_EXECUTABLE}" -V --target-env vulkan1.3 "-I${SHADER_SRC_DIR}"
+                "-I${CMAKE_SOURCE_DIR}/third_party/nanovdb" ${_defines}
                 --depfile "${_out}.d" -o "${_out}" "${SHADER_SRC_DIR}/${shader}"
         DEPENDS "${SHADER_SRC_DIR}/${shader}"
         DEPFILE "${_out}.d"
@@ -184,21 +259,24 @@ compile_shader(mesh.frag mesh_rt.frag RAY_TRACING)
 compile_shader(shadow.vert shadow_masked.vert ALPHA_TESTED)
 # Path tracer ray generation variants: [_ser] shader execution reordering, [_env] environment
 # importance sampling, [_glass] transmission (scenes with transmissive materials), [_ris] the
-# experimental emissive RIS, [_split] the custom
-# denoiser's separate specular signal. Dormant code costs registers (occupancy), so each frame
+# experimental emissive RIS, [_rr] DLSS Ray Reconstruction guide buffers, [_split] the custom
+# denoiser's separate specular signal, [_wx] weather, [_fire] volumetric fire. Dormant code costs registers (occupancy), so each frame
 # binds the leanest variant that covers what it does. pathtrace.rgen itself is the plain one.
 foreach(ser IN ITEMS "" "_ser")
     foreach(env IN ITEMS "" "_env")
         foreach(glass IN ITEMS "" "_glass")
             foreach(ris IN ITEMS "" "_ris")
-              foreach(mode IN ITEMS "" "_split")
+              foreach(mode IN ITEMS "" "_rr" "_split")
                foreach(wx IN ITEMS "" "_wx")
-                set(_name "pathtrace${ser}${env}${glass}${ris}${mode}${wx}.rgen")
-                if(_name STREQUAL "pathtrace.rgen")
+                foreach(fire IN ITEMS "" "_fire")
+                set(_name "pathtrace${ser}${env}${glass}${ris}${mode}${wx}${fire}.rgen")
+                if(_name STREQUAL "pathtrace.rgen" OR (ris AND fire)) # fire has its own light sampling: no RIS variants
                     continue()
                 endif()
                 set(_defs "")
-                if(mode STREQUAL "_split")
+                if(mode STREQUAL "_rr")
+                    list(APPEND _defs RR_GUIDES)
+                elseif(mode STREQUAL "_split")
                     list(APPEND _defs SPECULAR_SPLIT)
                 endif()
                 if(ser)
@@ -216,7 +294,11 @@ foreach(ser IN ITEMS "" "_ser")
                 if(wx)
                     list(APPEND _defs WEATHER)
                 endif()
+                if(fire)
+                    list(APPEND _defs FIRE)
+                endif()
                 compile_shader(pathtrace.rgen ${_name} ${_defs})
+                endforeach()
                endforeach()
               endforeach()
             endforeach()
@@ -231,9 +313,23 @@ compile_shader(mesh_pbr.frag mesh_pbr_rt_pom.frag RAY_TRACING PARALLAX_MAPPING)
 # Weather variants of the PBR scene shader (weather set bound as set 3): cloud-shadowed sun, the
 # measured sky light, reflections of the procedural sky, wet surfaces.
 compile_shader(mesh_pbr.frag mesh_pbr_wx.frag WEATHER)
+compile_shader(ssl_resolve.comp ssl_resolve_wx.comp WEATHER)
 compile_shader(mesh_pbr.frag mesh_pbr_rt_wx.frag RAY_TRACING WEATHER)
 compile_shader(mesh_pbr.frag mesh_pbr_pom_wx.frag PARALLAX_MAPPING WEATHER)
 compile_shader(mesh_pbr.frag mesh_pbr_rt_pom_wx.frag RAY_TRACING PARALLAX_MAPPING WEATHER)
+# Volumetric fire: the light grid with ray-query shadows, and one shader per simulation pass.
+compile_shader(fire_light.comp fire_light_rt.comp RAY_TRACING)
+compile_shader(optics_sun.comp optics_sun_rt.comp RAY_TRACING)
+# Volumetric lighting: [_rt] ray-query visibility (else the shadow maps), [_wx] weather.
+foreach(shader IN ITEMS volumetric_guide volumetric_trace)
+    compile_shader(${shader}.comp ${shader}_rt.comp RAY_TRACING)
+    compile_shader(${shader}.comp ${shader}_wx.comp WEATHER)
+endforeach()
+compile_shader(volumetric_trace.comp volumetric_trace_rt_wx.comp RAY_TRACING WEATHER)
+foreach(pass IN ITEMS clear solid advect_vel advect_scl maccormack maccormack_vel react curl confine divergence pressure project)
+    string(TOUPPER "PASS_${pass}" _pass_define)
+    compile_shader(fire_sim.comp fire_sim_${pass}.comp ${_pass_define})
+endforeach()
 add_custom_target(shaders ALL DEPENDS ${SHADER_OUTPUTS})
 add_dependencies(sponza_renderer shaders)
 
@@ -257,12 +353,14 @@ else()
                     "validation will only work if a Vulkan SDK is installed system-wide.")
 endif()
 
-# CPU reference renderer of the weather sky (Phase 7): a port of the sky / cloud shaders that renders
-# presets to PNG without a GPU. Kept in step with shaders/clouds.glsl and sky_common.glsl.
+# CPU renderer of the PRE-OVERHAUL weather sky (Phase 7 model): a port of the sky / cloud shaders as they
+# were before the atmosphere overhaul of 2026-12-02. Kept as a legacy before/after reference; it is NOT
+# in step with the current shaders (ATMOSPHERE_OVERHAUL_REPORT.md sec. 9).
 add_executable(weather_preview
     tools/weather_preview/weather_preview.cpp
     src/weather/weather_params.cpp
     src/weather/atmosphere_model.cpp
+    src/weather/spectral.cpp
     src/weather/cloud_optics.cpp
     src/weather/astronomy.cpp
     src/weather/hydrology.cpp
@@ -275,6 +373,14 @@ target_compile_definitions(weather_preview PRIVATE GLM_FORCE_RADIANS GLM_ENABLE_
     SPZ_ENABLE_ASSERTS=1 SPZ_DEV_BUILD=1 SPZ_ENABLE_PROFILING=0)
 if(MSVC)
     target_compile_options(weather_preview PRIVATE /W4 /permissive- /utf-8 /O2 /wd4100 /fp:fast)
+endif()
+
+# Statistical comparison of rendered skies with reference photographs (atmosphere overhaul, 2026-12-02).
+add_executable(sky_compare tools/sky_compare/sky_compare.cpp tools/sky_compare/stb_impl.cpp)
+target_include_directories(sky_compare PRIVATE ${STB_INCLUDE_DIR})
+target_compile_definitions(sky_compare PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(sky_compare PRIVATE /W4 /permissive- /utf-8 /O2)
 endif()
 
 # Offline preparation of the astronomical assets (assets/sky -> assets/sky/generated): star catalogue,

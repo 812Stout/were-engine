@@ -72,18 +72,24 @@ void main() {
     // Irradiance on an up-facing surface (cosine lobe around +Y), Ramamoorthi & Hanrahan.
     const float A0 = W_PI, A1 = 2.0 * W_PI / 3.0, A2 = W_PI / 4.0;
     vec3 up = A0 * 0.282095 * sh[0] + A1 * 0.488603 * sh[1] + A2 * (0.315392 * -1.0 * sh[6] + 0.546274 * -1.0 * sh[8]);
-    // w: beam transmittance from the middle of the cloud layer (are there sunlit cloud faces? - the
-    // CPU's exposure meter keys on them only if there are).
-    float midLayer = 0.5 * (weather.cloudLayer.x + weather.cloudLayer.y);
-    skyLight.irradianceUp = vec4(max(up, vec3(0.0)), cloudFarSunTransmittance(midLayer));
-    skyLight.averageRadiance = vec4(max(sh[0] * 0.282095, vec3(0.0)), 1.0);
-    // Feedback for the CPU: beam transmittance at the camera and below the deck, mean vertical
-    // optical depth of the layer, largest cloud fraction over the layer's altitudes.
-    float cover = 0.0;
-    for (int k = 0; k < kCloudProfileBins; k += 2) {
-        float h = weather.cloudLayer.x + (float(k) + 0.5) / float(kCloudProfileBins) * (weather.cloudLayer.y - weather.cloudLayer.x);
-        cover = max(cover, cloudLayerStats(h).x);
+    // w: beam transmittance from the middle of the lowest layer (are there sunlit cloud faces? - the CPU's
+    // exposure meter keys on them only if there are).
+    int n = cloudLayerCount();
+    float midT = 1.0;
+    if (n > 0) {
+        float mid = 0.5 * (layerBase(0) + layerTop(0));
+        midT = cloudFarLightTransmittance(0, mid, 0) * otherLayersTransmittance(vec3(0.0, kPlanetRadius + mid, 0.0), weather.sunDirection.xyz, 0);
     }
-    float tauMean = cloudFarField(weather.cloudLayer.x).y + cloudFarField(weather.cloudLayer.x).z;
-    skyLight.feedback = vec4(cloudSunVisibility(planetCamera()), regionalSunVisibility(), tauMean, cover);
+    skyLight.irradianceUp = vec4(max(up, vec3(0.0)), midT);
+    skyLight.averageRadiance = vec4(max(sh[0] * 0.282095, vec3(0.0)), 1.0);
+    // Feedback for the CPU: beam transmittance at the camera and at the ground (regional), the combined
+    // vertical optical depth and cover of all layers (random overlap).
+    float clear = 1.0, tau = 0.0;
+    for (int j = 0; j < kMaxCloudLayers; ++j) {
+        if (j >= n) break;
+        vec4 summary = cloudLayerSummary(j);
+        clear *= 1.0 - clamp(summary.x, 0.0, 1.0);
+        tau += summary.w;
+    }
+    skyLight.feedback = vec4(cloudSunVisibility(planetCamera()), regionalSunVisibility(), tau, 1.0 - clear);
 }

@@ -1,0 +1,4 @@
+GPU focus test: focus_test
+[22:49:42] Command: "<were>\build\release\bin\sponza_renderer.exe" --render-mode pt --denoiser dlss-rr --vsync 0 --validation --look-at -2.31 146.28 2.68 7.20 147.32 5.59 --settings "<temp>\gputest\test_settings.ini"
+[22:49:42] Started PID 10060; phase 1 FOCUSED for 600 s
+[22:49:46] BREADCRUMBS: [    3.159] [INFO ] [gpu     ] [main] GPU breadcrumbs enabled: every pass marks its start and completion in host memory (192 zones per frame, 2 frames); a GPU hang report names the pass the GPU stopped in

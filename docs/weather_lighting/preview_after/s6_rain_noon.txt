@@ -1,0 +1,5 @@
+DIAG preset heavy_rain sun_elevation 45.00 deg | direct_sun_ground (after air) 3.133, x cloud beam T 0.0000 -> on horizontal 0.0000 | cloud_tau_vertical_mean 51.3 cloud_tau_slant_sun 13.8 cover 0.97 | regional_beam_T 0.0007 | diffuse_sky_E 0.2457 (clear-sky 1.3622) | ground_E 0.2457 | extinction_ground 2.207 /km (rain 2.092 snow 0.000) visibility 1.77 km | rain 16.0 mm/h | exposure +2.08 EV (meter 0.307)
+DIAG contrast | 0.25 km T 0.576 | 0.50 km T 0.332 | 1.00 km T 0.110 | 2.00 km T 0.012 | 5.00 km T 0.000 | 10.00 km T 0.000
+HDR sky luminance: mean 0.0485 p05 0.0391 p50 0.0445 p95 0.0685 (p95/p05 1.75)
+HDR ground luminance: mean 0.0147 p05 0.0125 p50 0.0131 p95 0.0228 (p95/p05 1.82)
+s6_rain_noon.png: heavy_rain 480x270, sun elevation 45.0 deg azimuth -180, view yaw -35 pitch 10, exposure +2.08 EV; textures 9.1 s, render 0.4 s

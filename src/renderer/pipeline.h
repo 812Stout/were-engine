@@ -41,6 +41,12 @@ struct GraphicsPipelineDesc {
 
     VkFormat colorFormat = VK_FORMAT_UNDEFINED; // UNDEFINED = no colour attachment
     VkFormat depthFormat = VK_FORMAT_UNDEFINED; // UNDEFINED = no depth attachment
+    // Further colour attachments after the first (the raster G-buffer: render passes that write it
+    // declare these formats for every pipeline drawn inside them). Never blended; written only when
+    // 'writeExtraColor' is set, otherwise their write mask is 0 and the fragment shader need not
+    // output them.
+    std::vector<VkFormat> extraColorFormats;
+    bool writeExtraColor = false;
 };
 
 // Viewport and scissor are always dynamic.

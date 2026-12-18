@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#ifdef RAY_TRACING
+#extension GL_EXT_ray_query : require
+#define OPTICS_SET 3
+#include "common.glsl"
+layout(set = 0, binding = 6) uniform accelerationStructureEXT sceneTlas;
+layout(set = 1, binding = 2) uniform sampler2D textures[];
+#include "rt_scene.glsl"
+#endif
+#define OPTICS_SUN_ACCESS
+#include "optics_common.glsl"
+
+// How much of the sun's disc the lens sees. With ray tracing, rays from the camera over the disc (so
+// the sun can be outside the image and still flare); without, the depth buffer.
+layout(local_size_x = 1) in;
+layout(set = OPTICS_SET, binding = 3) uniform sampler2D sceneDepth;
+layout(set = OPTICS_SET, binding = 4) uniform sampler2D fireColor; // a = transmittance of fire and smoke
+
+const int kSamples = 16;
+
+#ifdef RAY_TRACING
+float sunRay(vec3 origin, vec3 direction) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, sceneTlas, gl_RayFlagsTerminateOnFirstHitEXT, 0xFFu, origin, 0.0, direction, 1.0e5);
+    uint candidates = 0u;
+    while (rayQueryProceedEXT(query)) {
+        if (++candidates > 256u) return 0.0; // GPU safety
+        if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        RtGeometry geometry = rtGeometries[uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)) +
+                                           uint(rayQueryGetIntersectionGeometryIndexEXT(query, false))];
+        if ((geometry.flags & (RT_GEOMETRY_ALPHA_BLEND | RT_GEOMETRY_TRANSMISSIVE)) != 0u) continue;
+        if ((geometry.flags & RT_GEOMETRY_ALPHA_MASK) == 0u) {
+            rayQueryConfirmIntersectionEXT(query);
+            continue;
+        }
+        Material material = materials[geometry.material];
+        vec2 uv = rtTriangleUv(geometry, uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false)),
+                               rayQueryGetIntersectionBarycentricsEXT(query, false));
+        if (textureLod(textures[nonuniformEXT(material.baseColorTexture)], uv, 0.0).a * material.baseColorFactor.a >= material.alphaCutoff)
+            rayQueryConfirmIntersectionEXT(query);
+    }
+    return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
+
+void main() {
+    float visible = 0.0;
+    vec3 L = optics.sunDirection.xyz;
+    vec3 T = normalize(abs(L.y) < 0.99 ? cross(vec3(0.0, 1.0, 0.0), L) : vec3(1.0, 0.0, 0.0));
+    vec3 B = cross(L, T);
+    // The same points every frame: a still camera gives a still image.
+    for (int i = 0; i < kSamples; ++i) {
+        float r = optics.sunDirection.w * sqrt((float(i) + 0.5) / float(kSamples)), a = float(i) * 2.39996323;
+#ifdef RAY_TRACING
+        visible += sunRay(optics.cameraPosition.xyz, normalize(L + (T * cos(a) + B * sin(a)) * r));
+#else
+        vec2 ndc = optics.sunNdc.xy + vec2(cos(a), sin(a)) * r / optics.tanHalf.xy;
+        if (all(lessThan(abs(ndc), vec2(1.0)))) visible += textureLod(sceneDepth, ndc * 0.5 + 0.5, 0.0).r >= 1.0 ? 1.0 : 0.0;
+#endif
+    }
+    visible *= optics.sunColor.w / float(kSamples);
+    if (optics.fireScale.z > 0.5) {
+        vec2 pixel = (optics.sunNdc.xy * 0.5 + 0.5) * optics.fireScale.xy;
+        if (all(greaterThanEqual(pixel, optics.fireRect.xy)) && all(lessThan(pixel, optics.fireRect.zw)))
+            visible *= clamp(textureLod(fireColor, pixel / optics.fireScale.xy, 0.0).a, 0.0, 1.0);
+    }
+    float previous = sunState.initialised > 0.5 ? sunState.visibility : visible;
+    sunState.visibility = mix(visible, previous, optics.tanHalf.z);
+    sunState.initialised = 1.0;
+}

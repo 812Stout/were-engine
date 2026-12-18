@@ -1,0 +1,5 @@
+DIAG preset thunderstorm sun_elevation 4.24 deg | direct_sun_ground (after air) 0.000, x cloud beam T 0.0000 -> on horizontal 0.0000 | cloud_tau_vertical_mean 161.1 cloud_tau_slant_sun 13.8 cover 0.96 | regional_beam_T 0.0000 | diffuse_sky_E 0.0004 (clear-sky 0.6174) | ground_E 0.0004 | extinction_ground 3.561 /km (rain 3.425 snow 0.000) visibility 1.10 km | rain 35.0 mm/h | exposure +4.28 EV (meter 0.004)
+DIAG contrast | 0.25 km T 0.411 | 0.50 km T 0.169 | 1.00 km T 0.028 | 2.00 km T 0.001 | 5.00 km T 0.000 | 10.00 km T 0.000
+HDR sky luminance: mean 0.0001 p05 0.0001 p50 0.0001 p95 0.0001 (p95/p05 1.40)
+HDR ground luminance: mean 0.0000 p05 0.0000 p50 0.0000 p95 0.0000 (p95/p05 1.97)
+s7_storm_sunset.png: thunderstorm 480x270, sun elevation 4.2 deg azimuth -94, view yaw 255 pitch 8, exposure +4.28 EV; textures 11.9 s, render 0.2 s

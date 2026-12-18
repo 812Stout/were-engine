@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// SSILVB temporal accumulation (half resolution). Reprojects last frame's accumulated signal with
+// the motion vector of the full-resolution pixel this one stands for, and keeps it only where last
+// frame's depth confirms the same surface (disocclusion rejection). The history length (B.a) sets
+// the blend weight, 1 / length, down to 1 / kMaxLength, so a fresh pixel converges quickly and a
+// settled one averages ~kMaxLength frames of rotated slices and jittered steps.
+
+#include "ssl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = SSL_SET, binding = 11) uniform sampler2D traceA;
+layout(set = SSL_SET, binding = 12) uniform sampler2D traceB;
+layout(set = SSL_SET, binding = 13) uniform sampler2D historyA; // filtered manually (texelFetch)
+layout(set = SSL_SET, binding = 14) uniform sampler2D historyB;
+layout(set = SSL_SET, binding = 15, rgba16f) uniform writeonly image2D outA;
+layout(set = SSL_SET, binding = 16, rgba16f) uniform writeonly image2D outB;
+
+const float kMaxLength = 24.0;
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, ivec2(ssl.halfScreen.xy)))) return;
+    vec4 a = texelFetch(traceA, q, 0);
+    vec4 b = texelFetch(traceB, q, 0);
+    if (b.b == 0.0) { // sky
+        imageStore(outA, q, a);
+        imageStore(outB, q, vec4(b.rgb, 0.0));
+        return;
+    }
+    float length_ = 1.0;
+    bool temporal = (ssl.frameInfo.y & SSL_FLAG_TEMPORAL) != 0u && sslHistory();
+    if (temporal) {
+        ivec2 p = min(q * 2, ivec2(ssl.screen.xy) - 1);
+        vec2 uv = (vec2(p) + 0.5) * ssl.screen.zw;
+        float depth = texelFetch(sslDepth, p, 0).r;
+        vec3 world = worldPositionAt(uv, depth);
+        vec2 motion = texelFetch(sslMotion, p, 0).xy;
+        // Last frame's depth this surface should have had, as linear depth.
+        vec4 prevClip = ssl.prevViewProj * vec4(world, 1.0);
+        float expected = linearDepth(prevClip.z / prevClip.w);
+        // History position in half-resolution texels: this texel's own centre moved by the motion
+        // (not the full-resolution pixel's UV, which is a quarter texel off and would blur the
+        // history a little more every frame). Manual bilinear filter: each tap is used only where
+        // last frame's depth there matches this surface (disocclusion rejection per tap).
+        vec2 hp = (vec2(q) + 0.5) + motion * ssl.halfScreen.xy - 0.5;
+        ivec2 h0 = ivec2(floor(hp));
+        vec2 f = hp - vec2(h0);
+        ivec2 halfMax = ivec2(ssl.halfScreen.xy) - 1, fullMax = ivec2(ssl.screen.xy) - 1;
+        vec4 ha = vec4(0.0), hb = vec4(0.0);
+        vec3 bentOld = vec3(0.0);
+        float wSum = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            ivec2 o = ivec2(i & 1, i >> 1);
+            ivec2 t = h0 + o;
+            if (any(lessThan(t, ivec2(0))) || any(greaterThan(t, halfMax))) continue;
+            float stored = linearDepth(texelFetch(sslPrevHiZ, min(t * 2, fullMax), 0).r);
+            if (abs(stored - expected) > 0.05 * max(expected, 1e-3)) continue;
+            vec4 tb = texelFetch(historyB, t, 0);
+            if (tb.b < 0.5) continue; // sky
+            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+            ha += texelFetch(historyA, t, 0) * w;
+            bentOld += decodeOctahedral(tb.xy) * w;
+            hb.a += tb.a * w;
+            wSum += w;
+        }
+        if (wSum > 0.05) {
+            ha /= wSum;
+            hb.a /= wSum;
+            {
+                length_ = min(hb.a + 1.0, kMaxLength);
+                float w = 1.0 / length_;
+                ha.rgb *= ssl.exposure.z;
+                a = mix(ha, a, w);
+                vec3 bentNew = decodeOctahedral(b.xy);
+                b.xy = encodeOctahedral(normalize(mix(normalize(bentOld + 1e-6), bentNew, w) + 1e-6));
+            }
+        }
+    }
+    imageStore(outA, q, a);
+    imageStore(outB, q, vec4(b.xy, 1.0, length_));
+}

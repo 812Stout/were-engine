@@ -7,6 +7,7 @@
 #include "renderer/vulkan_context.h"
 #include "weather/atmosphere_model.h"
 #include "weather/hydrology.h"
+#include "weather/spectral.h"
 #include "weather/weather_system.h"
 
 #include <glm/gtc/constants.hpp>
@@ -23,6 +24,16 @@ namespace gfx {
 
 namespace {
 
+// Mirrors 'CloudLayerData' in shaders/weather_common.glsl.
+struct CloudLayerUniform {
+    glm::vec4 altitude;
+    glm::vec4 shape;
+    glm::vec4 motion;
+    glm::vec4 form;
+    glm::vec4 mapInfo;
+    glm::vec4 shearDir;
+};
+
 // Mirrors 'WeatherData' in shaders/weather_common.glsl (std140).
 struct WeatherUniforms {
     glm::mat4 viewProj;
@@ -32,11 +43,11 @@ struct WeatherUniforms {
     glm::vec4 sunDirection;
     glm::vec4 solarIrradiance;
     glm::vec4 rayleighScattering;
+    glm::vec4 mieScattering;
     glm::vec4 mieAbsorption;
     glm::vec4 ozoneAbsorption;
+    glm::vec4 atmosphereParams;
     glm::vec4 cloudLayer;
-    glm::vec4 cloudShape;
-    glm::vec4 cloudMotion;
     glm::vec4 cloudQuality;
     glm::vec4 cloudMisc;
     glm::vec4 wind;
@@ -66,9 +77,11 @@ struct WeatherUniforms {
     glm::vec4 celestial2;
     glm::vec4 nightSky;
     glm::vec4 skyglowColour;
+    glm::vec4 noiseInfo;
+    CloudLayerUniform cloudLayers[weather::kMaxCloudLayers];
     glm::uvec4 flags;
 };
-static_assert(sizeof(WeatherUniforms) == 3 * 64 + 38 * 16 + 16);
+static_assert(sizeof(WeatherUniforms) == 3 * 64 + 39 * 16 + weather::kMaxCloudLayers * 6 * 16 + 16);
 
 // Mirrors 'SkyLighting' in shaders/weather_common.glsl (std430).
 struct SkyLightingData {
@@ -105,13 +118,17 @@ constexpr uint32_t kFlagHistory = 64u;
 constexpr uint32_t kFlagQuarter = 128u;
 constexpr uint32_t kFlagCloudStats = 256u;
 constexpr uint32_t kFlagSkyLight = 512u;
+constexpr uint32_t kFlagSkyViewLut = 1024u;
+constexpr uint32_t kFlagReference = 2048u;
 constexpr uint32_t kCloudProfileBins = 32; // shaders: kCloudProfileBins (weather_common.glsl)
+constexpr uint32_t kCloudProfileRows = 5;  // shaders: kCloudProfileRows (rows per layer)
+constexpr uint32_t kSkyViewLutWidth = 256, kSkyViewLutHeight = 128;
+constexpr uint32_t kBlueNoiseSize = 64;
 
 constexpr float kWeatherMapExtent = 160000.0f; // metres (shaders: kWeatherMapExtent / kExtent)
 constexpr uint32_t kWeatherMapSize = 1024;
 constexpr float kShadowMapExtent = 40000.0f;
 constexpr uint32_t kShadowMapSize = 512;
-constexpr float kCloudExtinction = 0.06f;      // 1/m at density 1
 constexpr float kMaxCloudMarch = 70000.0f;     // metres of cloud layer marched per ray
 
 enum Binding : uint32_t {
@@ -119,11 +136,12 @@ enum Binding : uint32_t {
     kTransmittance = 1,
     kShape = 2,
     kDetail = 3,
-    kWeatherMapSampled = 4,
+    kWeatherMapSampled = 4,      // 2D array, one slice per cloud layer
     kCloudShadowSampled = 5,
     kSkyCubeSampled = 6,
     kHydrologySampled = 7,
     kSkyViewSampled = 8,
+    kRayleighSampled = 9,        // Rayleigh-weighted transmittance LUT
     kTransmittanceStorage = 10,
     kShapeStorage = 11,
     kDetailStorage = 12,
@@ -136,31 +154,112 @@ enum Binding : uint32_t {
     kHdrStorage = 19,
     kDistanceStorage = 20,
     kDepthSampled = 21,
-    kWeatherMap2Sampled = 9,     // second weather map: cloud base, local type, density, erosion
-    kWeatherMap2Storage = 22,
+    kRayleighStorage = 22,
     kCloudShadowHistory = 23,    // the other slot's cloud shadow map (temporal accumulation)
     kSkyRawSampled = 24,         // this frame's raw sky samples, read by the composite's debug view
     kSkyLightingBuffer = 25,     // measured sky light (sky_lighting.comp), storage buffer
-    kCloudProfileSampled = 26,   // cloud layer statistics + far field (cloud_layer.comp)
+    kCloudProfileSampled = 26,   // cloud layer statistics, far fields, illumination (cloud_layer.comp)
     kCloudProfileStorage = 27,
     kMilkyWaySampled = 28,       // Milky Way / diffuse starlight (assets/sky/generated/milkyway.bin)
     kMoonAlbedoSampled = 29,     // lunar albedo pattern
     kMoonNormalSampled = 30,     // lunar surface normals
     kStarBuffer = 31,            // catalogue stars (storage buffer)
     kStarAccumStorage = 32,      // star accumulation, r32ui, 3 texels per pixel
-    kBindingCount = 33,
+    kMultiScatterSampled = 33,   // Psi_ms LUT
+    kMultiScatterStorage = 34,
+    kSkyIrradianceSampled = 35,  // clear-sky irradiance LUT
+    kSkyIrradianceStorage = 36,
+    kSkyViewLutSampled = 37,     // sky-view LUT (clear air behind the clouds)
+    kSkyViewLutStorage = 38,
+    kWarpSampled = 39,           // vector warp noise
+    kWarpStorage = 40,
+    kBlueNoiseSampled = 41,      // blue-noise mask
+    kBindingCount = 42,
 };
 
 bool isStorage(uint32_t b) {
-    return (b >= kTransmittanceStorage && b <= kSkyViewStorage) || b == kHdrStorage || b == kDistanceStorage || b == kWeatherMap2Storage ||
-           b == kCloudProfileStorage || b == kStarAccumStorage;
+    return (b >= kTransmittanceStorage && b <= kSkyViewStorage) || b == kHdrStorage || b == kDistanceStorage || b == kRayleighStorage ||
+           b == kCloudProfileStorage || b == kStarAccumStorage || b == kMultiScatterStorage || b == kSkyIrradianceStorage ||
+           b == kSkyViewLutStorage || b == kWarpStorage;
 }
 bool isSampler(uint32_t b) {
-    return (b >= kTransmittance && b <= kSkyViewSampled) || b == kWeatherMap2Sampled || b == kSkyHistorySampled || b == kDepthSampled ||
-           b == kCloudShadowHistory || b == kSkyRawSampled || b == kCloudProfileSampled || b == kMilkyWaySampled || b == kMoonAlbedoSampled ||
-           b == kMoonNormalSampled;
+    return (b >= kTransmittance && b <= kRayleighSampled) || b == kSkyHistorySampled || b == kDepthSampled || b == kCloudShadowHistory ||
+           b == kSkyRawSampled || b == kCloudProfileSampled || b == kMilkyWaySampled || b == kMoonAlbedoSampled || b == kMoonNormalSampled ||
+           b == kMultiScatterSampled || b == kSkyIrradianceSampled || b == kSkyViewLutSampled || b == kWarpSampled || b == kBlueNoiseSampled;
 }
 bool isStorageBuffer(uint32_t b) { return b == kSkyLightingBuffer || b == kStarBuffer; }
+
+// Blue-noise mask by void-and-cluster (Ulichney 1993): ranks of a 64 x 64 toroidal pattern whose every
+// threshold is a blue-noise point set (Gaussian energy, sigma 1.5 texels). Deterministic; ~30 ms once.
+std::vector<uint16_t> voidAndCluster(uint32_t size) {
+    const int n = static_cast<int>(size), count = n * n;
+    std::vector<float> kernel(count);
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const int dx = std::min(x, n - x), dy = std::min(y, n - y);
+            kernel[y * n + x] = std::exp(-static_cast<float>(dx * dx + dy * dy) / (2.0f * 1.5f * 1.5f));
+        }
+    std::vector<uint8_t> pattern(count, 0);
+    std::vector<float> energy(count, 0.0f);
+    const auto toggle = [&](int i, bool on) {
+        pattern[i] = on ? 1 : 0;
+        const int px = i % n, py = i / n;
+        const float sign = on ? 1.0f : -1.0f;
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x) energy[y * n + x] += sign * kernel[((y - py + n) % n) * n + ((x - px + n) % n)];
+    };
+    const auto tightestCluster = [&]() {
+        int best = -1;
+        for (int i = 0; i < count; ++i)
+            if (pattern[i] && (best < 0 || energy[i] > energy[best])) best = i;
+        return best;
+    };
+    const auto largestVoid = [&]() {
+        int best = -1;
+        for (int i = 0; i < count; ++i)
+            if (!pattern[i] && (best < 0 || energy[i] < energy[best])) best = i;
+        return best;
+    };
+    // Initial pattern: 10 % of the texels from a fixed LCG, then relaxed until stable.
+    uint32_t state = 12345u;
+    const int ones = count / 10;
+    for (int k = 0; k < ones;) {
+        state = state * 1664525u + 1013904223u;
+        const int i = static_cast<int>((state >> 8) % static_cast<uint32_t>(count));
+        if (!pattern[i]) {
+            toggle(i, true);
+            ++k;
+        }
+    }
+    for (int iter = 0; iter < 4 * count; ++iter) {
+        const int c = tightestCluster();
+        toggle(c, false);
+        const int v = largestVoid();
+        if (v == c) {
+            toggle(c, true);
+            break;
+        }
+        toggle(v, true);
+    }
+    const std::vector<uint8_t> initial = pattern;
+    const std::vector<float> initialEnergy = energy;
+    std::vector<int> rank(count, -1);
+    for (int r = ones - 1; r >= 0; --r) { // phase 1: remove the tightest clusters
+        const int c = tightestCluster();
+        toggle(c, false);
+        rank[c] = r;
+    }
+    pattern = initial;
+    energy = initialEnergy;
+    for (int r = ones; r < count; ++r) { // phases 2 and 3: fill the largest voids
+        const int v = largestVoid();
+        toggle(v, true);
+        rank[v] = r;
+    }
+    std::vector<uint16_t> out(count);
+    for (int i = 0; i < count; ++i) out[i] = static_cast<uint16_t>((static_cast<float>(rank[i]) + 0.5f) / static_cast<float>(count) * 65535.0f);
+    return out;
+}
 
 // Fragment: the rasterizer's weather shading variant (mesh_pbr_wx*.frag) binds this set as set 3.
 constexpr VkShaderStageFlags kStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
@@ -268,8 +367,8 @@ void WeatherRenderer::init(VulkanContext& context, const std::filesystem::path& 
     dbg::setObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, m_setLayout, "Weather Set Layout");
 
     const VkDescriptorPoolSize poolSizes[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-                                               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 18},
-                                               {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 14},
+                                               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 24},
+                                               {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 20},
                                                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 2}};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 2;
@@ -333,7 +432,9 @@ void WeatherRenderer::init(VulkanContext& context, const std::filesystem::path& 
 
     // --- pipelines and the one-time noise generation -----------------------------------------
     try {
-        m_lutPipeline = loadPipeline("weather_lut.comp.spv", "Weather Transmittance LUT");
+        m_lutPipeline = loadPipeline("atmo_transmittance.comp.spv", "Atmosphere Transmittance LUTs");
+        m_multiScatterPipeline = loadPipeline("atmo_multiscatter.comp.spv", "Atmosphere Multiple Scattering + Irradiance LUTs");
+        m_skyViewLutPipeline = loadPipeline("atmo_skyview.comp.spv", "Atmosphere Sky-View LUT");
         m_noisePipeline = loadPipeline("weather_noise.comp.spv", "Weather Noise");
         m_mapPipeline = loadPipeline("weather_map.comp.spv", "Weather Map");
         m_shadowPipeline = loadPipeline("cloud_shadow.comp.spv", "Cloud Shadow Map");
@@ -353,6 +454,9 @@ void WeatherRenderer::init(VulkanContext& context, const std::filesystem::path& 
             p.mode = 1u;
             vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
             vkCmdDispatch(cmd, 32 / 4, 32 / 4, 32 / 4);
+            p.mode = 2u;
+            vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+            vkCmdDispatch(cmd, 64 / 4, 64 / 4, 64 / 4);
             memoryBarrier(cmd, kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, shaderReaders(*m_context), VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         });
         m_available = true;
@@ -369,19 +473,35 @@ void WeatherRenderer::init(VulkanContext& context, const std::filesystem::path& 
 void WeatherRenderer::createStaticImages() {
     VulkanContext& context = *m_context;
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    m_transmittance = createImage2D(context, 256, 64, VK_FORMAT_R16G16B16A16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                    "Weather Transmittance LUT");
+    // FP32 LUTs: twilight transmittances (~1e-6) and night radiances are below half-float precision.
+    m_transmittance = createImage2D(context, 256, 64, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                    "Atmosphere Transmittance LUT (spectral)");
+    m_rayleighLut = createImage2D(context, 256, 64, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                  "Atmosphere Rayleigh-Weighted Transmittance LUT");
+    m_multiScatter = createImage2D(context, 32, 32, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                   "Atmosphere Multiple Scattering LUT");
+    m_skyIrradiance = createImage2D(context, 96, 32, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                    "Atmosphere Sky Light LUT (3 sections)");
+    m_skyViewLut = createImage2D(context, kSkyViewLutWidth, kSkyViewLutHeight, VK_FORMAT_R32G32B32A32_SFLOAT, usage,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 1, "Atmosphere Sky-View LUT");
     m_shapeNoise = createImage3D(128, VK_FORMAT_R8G8B8A8_UNORM, "Cloud Shape Noise");
     m_detailNoise = createImage3D(32, VK_FORMAT_R8G8B8A8_UNORM, "Cloud Detail Noise");
-    m_weatherMap = createImage2D(context, kWeatherMapSize, kWeatherMapSize, VK_FORMAT_R16G16B16A16_SFLOAT, usage,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, 1, "Weather Map");
-    m_weatherMap2 = createImage2D(context, kWeatherMapSize, kWeatherMapSize, VK_FORMAT_R16G16B16A16_SFLOAT, usage,
-                                  VK_IMAGE_ASPECT_COLOR_BIT, 1, "Weather Map 2 (cloud base / type / density / erosion)");
+    m_warpNoise = createImage3D(64, VK_FORMAT_R8G8B8A8_UNORM, "Cloud Warp Noise");
+    {
+        ImageDesc maps;
+        maps.name = "Weather Maps (one slice per cloud layer)";
+        maps.width = maps.height = kWeatherMapSize;
+        maps.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        maps.usage = usage;
+        maps.layers = weather::kMaxCloudLayers;
+        m_weatherMap = createImage(context, maps);
+    }
     for (uint32_t i = 0; i < 2; ++i)
-        m_cloudShadow[i] = createImage2D(context, kShadowMapSize, kShadowMapSize, VK_FORMAT_R32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                         i == 0 ? "Cloud Shadow Map 0" : "Cloud Shadow Map 1");
-    m_cloudProfile = createImage2D(context, kCloudProfileBins, 3, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                   "Cloud Layer Profile");
+        m_cloudShadow[i] = createImage2D(context, kShadowMapSize, kShadowMapSize, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                         1, i == 0 ? "Cloud Shadow Map 0" : "Cloud Shadow Map 1");
+    m_cloudProfile = createImage2D(context, kCloudProfileBins, weather::kMaxCloudLayers * kCloudProfileRows, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                   usage, VK_IMAGE_ASPECT_COLOR_BIT, 1, "Cloud Layer Profiles");
+    createBlueNoise();
     loadNightSkyAssets();
     ImageDesc cube;
     cube.name = "Weather Sky Cube";
@@ -402,9 +522,10 @@ void WeatherRenderer::createStaticImages() {
         const VkClearColorValue zero{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
         const VkImageSubresourceRange allMips{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-        for (const Image* image : {&m_transmittance, &m_shapeNoise, &m_detailNoise, &m_weatherMap, &m_weatherMap2, &m_cloudShadow[0],
-                                   &m_cloudShadow[1], &m_skyCube, &m_hydrology, &m_cloudProfile}) {
-            if (image == &m_skyCube) {
+        for (const Image* image : {&m_transmittance, &m_rayleighLut, &m_multiScatter, &m_skyIrradiance, &m_skyViewLut, &m_shapeNoise,
+                                   &m_detailNoise, &m_warpNoise, &m_weatherMap, &m_cloudShadow[0], &m_cloudShadow[1], &m_skyCube, &m_hydrology,
+                                   &m_cloudProfile}) {
+            if (image == &m_skyCube || image == &m_weatherMap) {
                 // All mips of all faces (imageBarrier() covers mip 0 only).
                 VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
                 b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -424,7 +545,7 @@ void WeatherRenderer::createStaticImages() {
             }
             imageBarrier(cmd, image->handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-            if (image != &m_shapeNoise && image != &m_detailNoise) {
+            if (image != &m_shapeNoise && image != &m_detailNoise && image != &m_warpNoise) {
                 if (image == &m_hydrology) {
                     VkClearColorValue clearUint{};
                     vkCmdClearColorImage(cmd, image->handle, VK_IMAGE_LAYOUT_GENERAL, &clearUint, 1, &range);
@@ -437,6 +558,26 @@ void WeatherRenderer::createStaticImages() {
         memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     });
+}
+
+void WeatherRenderer::createBlueNoise() {
+    VulkanContext& context = *m_context;
+    const std::vector<uint16_t> ranks = voidAndCluster(kBlueNoiseSize);
+    m_blueNoise = createImage2D(context, kBlueNoiseSize, kBlueNoiseSize, VK_FORMAT_R16_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 1, "Blue Noise (void and cluster)");
+    Buffer staging = createBuffer(context, ranks.size() * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, BufferMemory::CpuToGpu, "Blue Noise Staging");
+    std::memcpy(staging.mapped, ranks.data(), ranks.size() * 2);
+    context.immediateSubmit([&](VkCommandBuffer cmd) {
+        imageBarrier(cmd, m_blueNoise.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {kBlueNoiseSize, kBlueNoiseSize, 1};
+        vkCmdCopyBufferToImage(cmd, staging.handle, m_blueNoise.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        imageBarrier(cmd, m_blueNoise.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    });
+    destroyBuffer(context, staging);
 }
 
 void WeatherRenderer::ensureHydrologyImage(uint32_t width, uint32_t height) {
@@ -480,8 +621,14 @@ void WeatherRenderer::resize(VkExtent2D extent, const Image& hdr, const Image& d
     m_hdrView = hdr.view;
     m_depthImage = depth.handle;
     m_depthView = depth.view;
+    createSizedImages();
+}
+
+void WeatherRenderer::createSizedImages() {
     VulkanContext& context = *m_context;
-    const uint32_t hw = std::max(1u, (extent.width + 1) / 2), hh = std::max(1u, (extent.height + 1) / 2);
+    const VkExtent2D extent = m_extent;
+    const uint32_t div = std::max(m_skyDivisor, 1u);
+    const uint32_t hw = std::max(1u, (extent.width + div - 1) / div), hh = std::max(1u, (extent.height + div - 1) / div);
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     // FP32: night sky radiance (~1e-8 units) is below half-float precision.
     m_skyRaw = createImage2D(context, hw, hh, VK_FORMAT_R32G32B32A32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, 1, "Sky View Samples");
@@ -531,7 +678,17 @@ void WeatherRenderer::writeDescriptors() {
             {kShape, m_shapeNoise.view, m_linearRepeat, VK_IMAGE_LAYOUT_GENERAL},
             {kDetail, m_detailNoise.view, m_linearRepeat, VK_IMAGE_LAYOUT_GENERAL},
             {kWeatherMapSampled, m_weatherMap.view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
-            {kWeatherMap2Sampled, m_weatherMap2.view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
+            {kRayleighSampled, m_rayleighLut.view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
+            {kRayleighStorage, m_rayleighLut.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+            {kMultiScatterSampled, m_multiScatter.view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
+            {kMultiScatterStorage, m_multiScatter.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+            {kSkyIrradianceSampled, m_skyIrradiance.view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
+            {kSkyIrradianceStorage, m_skyIrradiance.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+            {kSkyViewLutSampled, m_skyViewLut.view, m_linearMipRepeatU, VK_IMAGE_LAYOUT_GENERAL},
+            {kSkyViewLutStorage, m_skyViewLut.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+            {kWarpSampled, m_warpNoise.view, m_linearRepeat, VK_IMAGE_LAYOUT_GENERAL},
+            {kWarpStorage, m_warpNoise.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
+            {kBlueNoiseSampled, m_blueNoise.view, m_nearestClamp, VK_IMAGE_LAYOUT_GENERAL},
             {kCloudShadowSampled, m_cloudShadow[slot].view, m_linearClamp, VK_IMAGE_LAYOUT_GENERAL},
             {kCloudShadowHistory, m_cloudShadow[slot ^ 1u].view, m_nearestClamp, VK_IMAGE_LAYOUT_GENERAL},
             {kSkyCubeSampled, m_skyCube.view, m_linearMipClamp, VK_IMAGE_LAYOUT_GENERAL},
@@ -547,7 +704,6 @@ void WeatherRenderer::writeDescriptors() {
             {kShapeStorage, m_shapeNoise.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
             {kDetailStorage, m_detailNoise.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
             {kWeatherMapStorage, m_weatherMap.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
-            {kWeatherMap2Storage, m_weatherMap2.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
             {kCloudShadowStorage, m_cloudShadow[slot].view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
             {kSkyCubeStorage, m_skyCubeArrayView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
             {kSkyRawStorage, m_skyRaw.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL},
@@ -604,7 +760,7 @@ void WeatherRenderer::shutdown() {
     if (!m_context) return;
     VulkanContext& context = *m_context;
     VkDevice device = context.device;
-    for (VkPipeline* p : {&m_lutPipeline, &m_noisePipeline, &m_mapPipeline, &m_shadowPipeline, &m_skyPipeline, &m_resolvePipeline,
+    for (VkPipeline* p : {&m_lutPipeline, &m_multiScatterPipeline, &m_skyViewLutPipeline, &m_noisePipeline, &m_mapPipeline, &m_shadowPipeline, &m_skyPipeline, &m_resolvePipeline,
                           &m_compositePipeline, &m_layerPipeline, &m_skyLightingPipeline, &m_starPipeline, &m_meterPipeline}) {
         if (*p) vkDestroyPipeline(device, *p, nullptr);
         *p = VK_NULL_HANDLE;
@@ -612,8 +768,9 @@ void WeatherRenderer::shutdown() {
     destroySizedImages();
     if (m_skyCubeArrayView) vkDestroyImageView(device, m_skyCubeArrayView, nullptr);
     m_skyCubeArrayView = VK_NULL_HANDLE;
-    for (Image* image : {&m_transmittance, &m_shapeNoise, &m_detailNoise, &m_weatherMap, &m_weatherMap2, &m_cloudShadow[0],
-                         &m_cloudShadow[1], &m_skyCube, &m_hydrology, &m_cloudProfile, &m_milkyWay, &m_moonAlbedo, &m_moonNormal})
+    for (Image* image : {&m_transmittance, &m_rayleighLut, &m_multiScatter, &m_skyIrradiance, &m_skyViewLut, &m_shapeNoise, &m_detailNoise,
+                         &m_warpNoise, &m_blueNoise, &m_weatherMap, &m_cloudShadow[0], &m_cloudShadow[1], &m_skyCube, &m_hydrology,
+                         &m_cloudProfile, &m_milkyWay, &m_moonAlbedo, &m_moonNormal})
         destroyImage(context, *image);
     destroyBuffer(context, m_stars);
     for (Buffer& b : m_hydrologyStaging) destroyBuffer(context, b);
@@ -636,9 +793,10 @@ void WeatherRenderer::shutdown() {
 
 uint64_t WeatherRenderer::memoryBytes() const {
     uint64_t bytes = 0;
-    for (const Image* image : {&m_transmittance, &m_shapeNoise, &m_detailNoise, &m_weatherMap, &m_weatherMap2, &m_cloudShadow[0],
-                               &m_cloudShadow[1], &m_skyCube, &m_hydrology, &m_skyRaw, &m_skyView[0], &m_skyView[1], &m_sceneDistance,
-                               &m_cloudProfile, &m_milkyWay, &m_moonAlbedo, &m_moonNormal, &m_starAccum})
+    for (const Image* image : {&m_transmittance, &m_rayleighLut, &m_multiScatter, &m_skyIrradiance, &m_skyViewLut, &m_shapeNoise,
+                               &m_detailNoise, &m_warpNoise, &m_blueNoise, &m_weatherMap, &m_cloudShadow[0], &m_cloudShadow[1], &m_skyCube,
+                               &m_hydrology, &m_skyRaw, &m_skyView[0], &m_skyView[1], &m_sceneDistance, &m_cloudProfile, &m_milkyWay,
+                               &m_moonAlbedo, &m_moonNormal, &m_starAccum})
         bytes += image->sizeBytes;
     bytes += m_stars.size;
     for (const Buffer& b : m_hydrologyStaging) bytes += b.size;
@@ -667,17 +825,52 @@ void WeatherRenderer::fillUniforms(uint32_t slot, const RenderSettings& settings
     const float altitude = std::max((view.cameraPosition.y - settings.sceneGroundLevel) / ws, 1.0f) + 1.7f;
     u.solarIrradiance = glm::vec4(C::solarTint() * (C::kSolarIrradiance * p.sunIntensity), altitude);
     const float turbidity = std::max(p.turbidity, 0.5f);
-    u.rayleighScattering = glm::vec4(C::rayleighScattering(), C::mieScatteringBase().x * turbidity);
-    u.mieAbsorption = glm::vec4(C::mieAbsorptionBase().x * turbidity, 0.8f, 0.4f, 0.15f);
-    u.ozoneAbsorption = glm::vec4(C::ozoneAbsorption(), 0.0f);
-    const glm::vec2 layer = weather::cloudLayer(p);
-    u.cloudLayer = glm::vec4(layer.x, layer.y, std::clamp(p.cloudCoverage, 0.0f, 1.0f), std::max(p.cloudDensity, 0.0f));
-    u.cloudShape = glm::vec4(std::clamp(p.cloudType, 0.0f, 1.0f), std::clamp(p.convection, 0.0f, 1.0f), std::clamp(p.erosion, 0.0f, 1.0f),
-                             std::clamp(p.anvil, 0.0f, 1.0f));
-    u.cloudMotion = glm::vec4(f.cloudOffset, f.cloudEvolution, std::max(p.cloudScale, 0.2f));
+    // Effective band coefficients of the spectral model (weather/spectral.h); the LUTs integrate the spectra.
+    const weather::spectral::EffectiveCoefficients air = weather::spectral::effectiveCoefficients(turbidity);
+    u.rayleighScattering = glm::vec4(air.rayleigh, 0.0f);
+    u.mieScattering = glm::vec4(air.mieScattering, weather::spectral::kAngstromExponent);
+    u.mieAbsorption = glm::vec4(air.mieAbsorption, 0.8f);
+    u.ozoneAbsorption = glm::vec4(air.ozone, 0.15f);
+    u.atmosphereParams = glm::vec4(turbidity, weather::spectral::kOzoneDobson, std::max(p.deckEdge, 0.0f) * 1000.0f, 0.0f);
+    // Cloud layers (sorted; WeatherSystem). Each layer's weather map is centred on the camera in that
+    // layer's own cloud space, snapped to map texels (no swimming).
+    const glm::vec2 camWorld = glm::vec2(view.cameraPosition.x, view.cameraPosition.z) / ws;
+    const float texel = kWeatherMapExtent / static_cast<float>(kWeatherMapSize);
+    float lowest = 0.0f, highest = 0.0f, maxCover = 0.0f;
+    const int layerCount = std::min(f.cloudLayerCount, weather::kMaxCloudLayers);
+    for (int i = 0; i < layerCount; ++i) {
+        const weather::CloudLayerDesc& l = f.cloudLayers[i];
+        CloudLayerUniform& c = u.cloudLayers[i];
+        c.altitude = glm::vec4(l.base, l.top, l.coverage, l.extinction);
+        c.shape = glm::vec4(l.type, l.convection, l.erosion, l.anvil);
+        c.motion = glm::vec4(l.offset, l.evolution, l.scale);
+        c.form = glm::vec4(l.bandAxis, l.stretch, l.undulation);
+        // The slice keeps the centre it was generated with until it is regenerated (round robin in
+        // recordPrepare); a slice whose parameters changed, or whose window drifted by more than 1/8, now.
+        const glm::vec2 centre = glm::floor((camWorld - l.offset) / texel) * texel;
+        const float key = l.base + 7.0f * l.top + 1e3f * l.coverage + 1e4f * l.type + 3e4f * l.stretch + 1e5f * l.scale + (l.ice ? 5e5f : 0.0f);
+        if (!m_layerMapValid[i] || m_layerMapKey[i] != key || glm::length(centre - m_layerMapCentre[i]) > kWeatherMapExtent / 8.0f) {
+            m_layerMapValid[i] = false;
+            m_layerMapCentre[i] = centre;
+            m_layerMapKey[i] = key;
+        } else if (m_mapRoundRobin % static_cast<uint32_t>(std::max(layerCount, 1)) == static_cast<uint32_t>(i)) {
+            m_layerMapCentre[i] = centre; // this frame's round-robin slice is regenerated around the camera
+        }
+        c.mapInfo = glm::vec4(m_layerMapCentre[i], l.ice ? 1.0f : 0.0f, l.shear);
+        c.shearDir = glm::vec4(l.shearDirection, l.dropletDiameter, l.detailScale);
+        lowest = i == 0 ? l.base : std::min(lowest, l.base);
+        highest = std::max(highest, l.top);
+        maxCover = std::max(maxCover, l.coverage);
+    }
+    u.cloudLayer = glm::vec4(layerCount > 0 ? lowest : weather::cloudLayer(p).x, layerCount > 0 ? highest : weather::cloudLayer(p).y, maxCover,
+                             static_cast<float>(layerCount));
     u.cloudQuality = glm::vec4(static_cast<float>(std::clamp(o.viewSteps, 16u, 256u)), static_cast<float>(std::clamp(o.lightSteps, 2u, 8u)),
                                static_cast<float>(std::clamp(o.cubeSteps, 8u, 128u)), static_cast<float>(m_frame));
-    u.cloudMisc = glm::vec4(std::clamp(p.cirrus, 0.0f, 1.0f), kCloudExtinction, kMaxCloudMarch, 1.0f);
+    u.cloudMisc = glm::vec4(0.0f, weather::kCloudExtinction, kMaxCloudMarch, std::max(view.airHandoverMetres, 0.0f));
+    // Blue-noise offsets of this frame: R2 sequence (Roberts 2018) and a golden-ratio value rotation.
+    u.noiseInfo = glm::vec4(std::floor(std::fmod(0.7548776662f * static_cast<float>(m_frame), 1.0f) * 64.0f),
+                            std::floor(std::fmod(0.5698402910f * static_cast<float>(m_frame), 1.0f) * 64.0f),
+                            std::fmod(0.61803399f * static_cast<float>(m_frame), 1.0f), static_cast<float>(o.skyQuality));
     u.wind = glm::vec4(f.windVector, f.gust, static_cast<float>(std::fmod(f.time, 86400.0)));
     u.precipitation = glm::vec4(f.rainIntensity, f.snowIntensity, p.wetnessOverride, std::max(p.puddleAmount, 0.0f));
     // fog.w: 2^-EV, so the diagnostic views' colours reach the tone mapper unscaled (Renderer::exposureEv).
@@ -688,14 +881,12 @@ void WeatherRenderer::fillUniforms(uint32_t slot, const RenderSettings& settings
     u.lightning = glm::vec4(f.lightningPosition, f.lightningFlash);
     u.hydroGrid = m_hydroGrid;
     u.hydroGrid2 = glm::vec4(m_hydroGrid2.x, std::max(o.streakVisibility, 0.0f), std::max(o.exposureTime, 1e-3f), 0.0f);
-    // Weather map / cloud shadow map centre: the camera in cloud space, snapped to weather map texels
-    // (both maps then sample the same world points every frame: no swimming).
-    const glm::vec2 cloudCamera = glm::vec2(view.cameraPosition.x, view.cameraPosition.z) / ws - f.cloudOffset;
-    const float texel = kWeatherMapExtent / static_cast<float>(kWeatherMapSize);
-    const glm::vec2 snapped = glm::floor(cloudCamera / texel) * texel;
+    // Cloud shadow map centre: the camera in the world ground frame, snapped to shadow map texels.
+    const float shadowTexel = kShadowMapExtent / static_cast<float>(kShadowMapSize);
+    const glm::vec2 snapped = glm::floor(camWorld / shadowTexel) * shadowTexel;
     m_mapCentre = snapped;
     u.shadowMap = glm::vec4(snapped, kShadowMapExtent, std::max(p.clearRadius, 0.0f) * 1000.0f);
-    const uint32_t hw = std::max(1u, (view.extent.width + 1) / 2), hh = std::max(1u, (view.extent.height + 1) / 2);
+    const uint32_t hw = m_skyRaw.extent.width, hh = m_skyRaw.extent.height;
     u.resolution = glm::vec4(static_cast<float>(view.extent.width), static_cast<float>(view.extent.height), static_cast<float>(hw),
                              static_cast<float>(hh));
     // w: the CPU's estimate of the share of the sun blocked by clouds - used by the shaders only until
@@ -741,7 +932,8 @@ void WeatherRenderer::fillUniforms(uint32_t slot, const RenderSettings& settings
                              (o.precipitation && (f.rainIntensity > 0.0f || f.snowIntensity > 0.0f) ? kFlagPrecipitation : 0u) |
                              (o.surfaces ? kFlagSurfaces : 0u) | (m_historyValid ? kFlagHistory : 0u) |
                              (o.quarterRate ? kFlagQuarter : 0u) | (m_profileFrames > 0 ? kFlagCloudStats : 0u) |
-                             (m_skyLightingFrames > 0 ? kFlagSkyLight : 0u),
+                             (m_skyLightingFrames > 0 ? kFlagSkyLight : 0u) | kFlagSkyViewLut |
+                             (o.skyQuality == SkyQuality::Reference ? kFlagReference : 0u),
                          m_cubeFace, kCubeSize, static_cast<uint32_t>(o.debugView));
     std::memcpy(m_uniforms[slot].mapped, &u, sizeof(u));
 }
@@ -918,6 +1110,16 @@ bool WeatherRenderer::recordPrepare(VkCommandBuffer cmd, uint32_t slot, const Re
                                     prof::GpuProfiler& profiler) {
     if (!m_available || !settings.weather.enabled || !settings.weatherFrame || !m_skyRaw.handle) return false;
     const weather::WeatherFrame& f = *settings.weatherFrame;
+    // A quality preset with another sky view resolution: recreate the sized images (user action; the
+    // device is idle before anything this frame is recorded with them).
+    if (std::max(settings.weather.skyResolutionDivisor, 1u) != m_skyDivisor) {
+        VK_CHECK(vkDeviceWaitIdle(m_context->device));
+        m_skyDivisor = std::max(settings.weather.skyResolutionDivisor, 1u);
+        destroySizedImages();
+        createSizedImages();
+        LOG_INFO("weather", "Sky quality '{}': sky view {} x {}", skyQualityName(settings.weather.skyQuality), m_skyRaw.extent.width,
+                 m_skyRaw.extent.height);
+    }
     ++m_frame;
     readLightingFeedback(slot);
 
@@ -967,15 +1169,27 @@ bool WeatherRenderer::recordPrepare(VkCommandBuffer cmd, uint32_t slot, const Re
     const glm::vec4 lutKey(f.params.turbidity, f.params.fogDensity + 1000.0f * f.params.fogHeight,
                            f.rainExtinction + f.snowExtinction, weather::cloudLayer(f.params).x);
     if (!m_lutValid || lutKey != m_lutKey) {
-        prof::GpuZone z(profiler, cmd, "Transmittance LUT", kLabelWeather);
+        prof::GpuZone z(profiler, cmd, "Atmosphere LUTs", kLabelWeather);
         dispatch(cmd, slot, m_lutPipeline, 0, 0, groups(256, 8), groups(64, 8), 1, 0.0f);
+        computeToCompute(cmd);
+        dispatch(cmd, slot, m_multiScatterPipeline, 0, 0, groups(32, 8), groups(32, 8), 1, 0.0f); // Psi_ms
+        computeToCompute(cmd);
+        dispatch(cmd, slot, m_multiScatterPipeline, 1, 0, groups(96, 8), groups(32, 8), 1, 0.0f); // sky light (3 sections)
         computeToCompute(cmd);
         m_lutKey = lutKey;
         m_lutValid = true;
     }
     {
-        prof::GpuZone z(profiler, cmd, "Weather Map", kLabelWeather);
-        dispatch(cmd, slot, m_mapPipeline, 0, 0, groups(kWeatherMapSize, 8), groups(kWeatherMapSize, 8), 1, 0.0f);
+        // Slices whose parameters / window changed now, plus one slice per frame in turn (evolution, drift).
+        prof::GpuZone z(profiler, cmd, "Weather Maps", kLabelWeather);
+        const int count = std::min(f.cloudLayerCount, weather::kMaxCloudLayers);
+        const uint32_t turn = count > 0 ? m_mapRoundRobin % static_cast<uint32_t>(count) : 0u;
+        for (int i = 0; i < count; ++i)
+            if (!m_layerMapValid[i] || static_cast<uint32_t>(i) == turn) {
+                dispatch(cmd, slot, m_mapPipeline, 1, static_cast<uint32_t>(i), groups(kWeatherMapSize, 8), groups(kWeatherMapSize, 8), 1, 0.0f);
+                m_layerMapValid[i] = true;
+            }
+        ++m_mapRoundRobin;
     }
     computeToCompute(cmd);
     {
@@ -990,10 +1204,12 @@ bool WeatherRenderer::recordPrepare(VkCommandBuffer cmd, uint32_t slot, const Re
         if (restart || (m_frame & 1u) == 0u) {
             const float blend = restart ? 1.0f : f.transitioning ? 0.45f : 0.2f;
             m_profileReset = false;
-            dispatch(cmd, slot, m_layerPipeline, 0, 0, kCloudProfileBins, 1, 1, blend);
+            dispatch(cmd, slot, m_layerPipeline, 0, 0, kCloudProfileBins, static_cast<uint32_t>(std::max(f.cloudLayerCount, 1)), 1, blend);
             computeToCompute(cmd);
         }
-        dispatch(cmd, slot, m_layerPipeline, 1, 0, 1, 1, 1, 1.0f);
+        dispatch(cmd, slot, m_layerPipeline, 1, 0, static_cast<uint32_t>(std::max(f.cloudLayerCount, 1)), 1, 1, 1.0f); // far fields + summary
+        computeToCompute(cmd);
+        dispatch(cmd, slot, m_layerPipeline, 2, 0, 1, 1, 1, 1.0f); // illumination cascade
         ++m_profileFrames;
     }
     computeToCompute(cmd);
@@ -1015,6 +1231,12 @@ bool WeatherRenderer::recordPrepare(VkCommandBuffer cmd, uint32_t slot, const Re
         m_shadowCentre = m_mapCentre;
         m_shadowWrittenSlot = static_cast<int>(slot);
         m_shadowHistoryValid = true;
+    }
+    computeToCompute(cmd);
+    {
+        // Clear air behind the top cloud layer per view direction (every frame: sun, camera, cloud shadows).
+        prof::GpuZone z(profiler, cmd, "Sky-View LUT", kLabelWeather);
+        dispatch(cmd, slot, m_skyViewLutPipeline, 0, 0, groups(kSkyViewLutWidth, 8), groups(kSkyViewLutHeight, 8), 1, 0.0f);
     }
     computeToCompute(cmd);
     {

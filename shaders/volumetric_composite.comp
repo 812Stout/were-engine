@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Brings the scattered light back to full resolution (joint bilateral: of the four closest samples, those
+// that looked as far as this pixel does) and applies it: image x transmittance + scattered light.
+#include "volumetric_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 3, binding = 1, r32f) uniform readonly image2D guideImage;
+layout(set = 3, binding = 9, rgba16f) uniform readonly image2D accumulated;
+layout(set = 3, binding = 10, rgba16f) uniform readonly image2D info;
+layout(set = 3, binding = 11, rgba16f) uniform readonly image2D filterA;
+layout(set = 3, binding = 12, rgba16f) uniform readonly image2D filterB;
+layout(set = 3, binding = 15, rgba16f) uniform image2D hdrImage;
+layout(push_constant) uniform Push {
+    uint passes; // filter passes that ran
+    uint debug;  // 1 = the scattered light alone, 2 = the transmittance
+} push;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = ivec2(vol.resolution.zw);
+    if (any(greaterThanEqual(pixel, ivec2(vol.resolution.xy)))) return;
+    vec3 d = volViewDirection((vec2(pixel) + 0.5) / vol.resolution.xy);
+    float here = volGuideDistance(imageLoad(guideImage, pixel).r, volDustSpan(vol.cameraPosition.xyz, d).y);
+    vec2 at = (vec2(pixel) + 0.5) / float(vol.state.z) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1), q = clamp(base + o, ivec2(0), size - 1);
+        vec4 c = push.passes == 0u ? imageLoad(accumulated, q) : (push.passes & 1u) == 1u ? imageLoad(filterA, q) : imageLoad(filterB, q);
+        float t = imageLoad(info, q).x;
+        float difference = abs(t - here) / max(min(t, here), vol.cameraPosition.w);
+        float w = ((o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) + 0.02) / (0.02 + difference);
+        sum += c * w;
+        total += w;
+    }
+    vec4 light = sum / total;
+    vec4 colour = imageLoad(hdrImage, pixel);
+    vec3 scattered = light.rgb / vol.range.y * vol.range.z;
+    if (push.debug == 1u) colour.rgb = scattered;
+    else if (push.debug == 2u) colour.rgb = vec3(light.a) * (vol.range.z / vol.range.y);
+    else colour.rgb = max(colour.rgb * light.a + scattered, vec3(0.0));
+    imageStore(hdrImage, pixel, colour);
+}

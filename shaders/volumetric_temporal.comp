@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Temporal accumulation of the scattered light. The light hangs in the air, not on the surface behind
+// it, so it is reprojected from its own mean distance; the surface distance decides whether the old
+// pixel looked at the same thing. History is clipped to what the neighbourhood shows now, so a shaft
+// that a door or a body cuts off goes dark at once.
+#include "volumetric_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 3, binding = 5) uniform sampler2D rawScatter;
+layout(set = 3, binding = 6) uniform sampler2D rawInfo;
+layout(set = 3, binding = 7) uniform sampler2D historyScatter;
+layout(set = 3, binding = 8) uniform sampler2D historyInfo;
+layout(set = 3, binding = 9, rgba16f) uniform writeonly image2D outScatter;
+layout(set = 3, binding = 10, rgba16f) uniform writeonly image2D outInfo;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = ivec2(vol.resolution.zw);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec4 now = texelFetch(rawScatter, pixel, 0);
+    vec4 info = texelFetch(rawInfo, pixel, 0);
+
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    float tSum = 0.0, tWeight = 0.0, samples = 0.0;
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
+            vec3 c = texelFetch(rawScatter, q, 0).rgb;
+            vec4 i = texelFetch(rawInfo, q, 0);
+            m1 += c;
+            m2 += c * c;
+            samples += 1.0;
+            tSum += i.y * (i.z + 1e-4);
+            tWeight += i.z + 1e-4;
+        }
+    m1 /= samples;
+    vec3 sigma = sqrt(max(m2 / samples - m1 * m1, vec3(0.0)));
+    float mean = min(tSum / tWeight, info.x);
+
+    vec2 uv = (vec2(pixel) + 0.5) * float(vol.state.z) / vol.resolution.xy;
+    vec3 d = volViewDirection(uv);
+    vec4 clip = vol.prevViewProj * vec4(vol.cameraPosition.xyz + d * mean, 1.0);
+    float frames = 0.0;
+    vec4 old = now;
+    if (vol.temporal.y > 0.5 && clip.w > 1e-4) {
+        vec2 previous = clip.xy / clip.w * 0.5 + 0.5;
+        vec2 at = previous * vol.resolution.xy / float(vol.state.z) - 0.5;
+        float expected = length(vol.cameraPosition.xyz + d * info.x - vol.prevCameraPosition.xyz);
+        ivec2 base = ivec2(floor(at));
+        vec2 f = at - vec2(base);
+        vec4 sum = vec4(0.0);
+        float weight = 0.0, age = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            ivec2 o = ivec2(k & 1, k >> 1), q = base + o;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+            vec4 i = texelFetch(historyInfo, q, 0);
+            if (abs(i.x - expected) > 0.12 * max(min(expected, i.x), vol.cameraPosition.w)) continue;
+            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+            sum += texelFetch(historyScatter, q, 0) * w;
+            age += i.w * w;
+            weight += w;
+        }
+        if (weight > 0.02) {
+            old = sum / weight;
+            old.rgb *= vol.prevCameraPosition.w; // the storage scale follows the exposure
+            frames = age / weight;
+            float speed = length((previous - uv) * vol.resolution.xy);
+            vec3 reach = sigma * mix(2.5, 1.25, clamp(speed / 8.0, 0.0, 1.0)) + 0.002;
+            vec3 clipped = clamp(old.rgb, m1 - reach, m1 + reach);
+            // What had to be pulled back a long way is out of date: let it go faster.
+            float off = volLuminance(abs(clipped - old.rgb)) / (volLuminance(max(abs(old.rgb), abs(m1))) + 0.002);
+            frames *= 1.0 - 0.7 * clamp(off, 0.0, 1.0);
+            old.rgb = clipped;
+        }
+    }
+    frames = min(frames + 1.0, vol.temporal.x);
+    vec4 result = mix(old, now, 1.0 / frames);
+    if (any(isnan(result)) || any(isinf(result))) result = vec4(0.0, 0.0, 0.0, 1.0);
+    imageStore(outScatter, pixel, result);
+    imageStore(outInfo, pixel, vec4(info.x, mean, info.z, frames));
+}

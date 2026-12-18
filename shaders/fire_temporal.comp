@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// Temporal accumulation of the ray march. History is fetched where the fire seen in this pixel was
+// last frame - camera motion, and the gas' own velocity in simulated volumes - and clipped to the
+// colours found around the pixel now, so moving flames do not leave ghosts.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "fire_common.glsl"
+#include "fire_screen.glsl"
+layout(set = FIRE_SET, binding = 3) uniform sampler3D fireVelocity[FIRE_MAX_VOLUMES];
+layout(set = FIRE_SET, binding = 17) uniform sampler2D rawColor;
+layout(set = FIRE_SET, binding = 18) uniform sampler2D rawInfo;
+layout(set = FIRE_SET, binding = 19, rgba16f) uniform writeonly image2D historyColorOut;
+layout(set = FIRE_SET, binding = 20, rgba16f) uniform writeonly image2D historyInfoOut;
+layout(set = FIRE_SET, binding = 21) uniform sampler2D historyColor;
+layout(set = FIRE_SET, binding = 22) uniform sampler2D historyInfo;
+
+// Compressed while blending: one very bright sample must not dominate (Karis 2014).
+vec4 compress(vec4 c) { return vec4(c.rgb / (1.0 + 0.05 * fireLuminance(c.rgb)), c.a); }
+vec4 expand(vec4 c) { return vec4(c.rgb / max(1.0 - 0.05 * fireLuminance(c.rgb), 1e-3), c.a); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(fire.rect.xy);
+    if (any(greaterThanEqual(pixel, ivec2(fire.rect.zw)))) return;
+    ivec2 lo = ivec2(fire.rect.xy), hi = ivec2(fire.rect.zw) - 1;
+    vec4 raw = texelFetch(rawColor, pixel, 0), info = texelFetch(rawInfo, pixel, 0);
+    vec4 current = compress(raw), mean = vec4(0.0), square = vec4(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec4 c = compress(texelFetch(rawColor, clamp(pixel + ivec2(x, y), lo, hi), 0));
+            mean += c;
+            square += c * c;
+        }
+    mean /= 9.0;
+    vec4 deviation = sqrt(max(square / 9.0 - mean * mean, vec4(0.0)));
+
+    float blend = 0.0;
+    vec4 history = current;
+    float historyHaze = info.x;
+    if ((fire.counts.y & FIRE_FLAG_HISTORY) != 0u && fire.control.x > 0.0) {
+        vec2 uv = (vec2(pixel) + 0.5) / fire.resolution.zw;
+        vec3 position = fire.cameraPosition.xyz + fireCameraRay(uv) * max(info.y, 0.01);
+        // Follow the gas (simulated volumes store its velocity, m/s in the volume's frame).
+        int v = int(info.w) - 1;
+        if (v >= 0 && v < int(fire.counts.x) && fire.volumes[v].source.x == 0u) {
+            vec3 box = (fire.volumes[v].worldToBox * vec4(position, 1.0)).xyz;
+            vec3 local = textureLod(fireVelocity[nonuniformEXT(v)], box, 0.0).xyz;
+            vec3 world = mat3(fire.volumes[v].boxToWorld) * (local / fire.volumes[v].extent.xyz) * fire.volumes[v].aabbMax.w;
+            position -= world * fire.control.z;
+        }
+        vec4 clip = fire.prevViewProj * vec4(position, 1.0);
+        if (clip.w > 0.0) {
+            vec2 before = clip.xy / clip.w * 0.5 + 0.5;
+            vec2 at = before * fire.resolution.zw;
+            if (all(greaterThan(at, fire.prevRect.xy + 0.5)) && all(lessThan(at, fire.prevRect.zw - 0.5))) {
+                history = compress(max(textureLod(historyColor, before, 0.0), vec4(0.0)));
+                historyHaze = textureLod(historyInfo, before, 0.0).x;
+                vec4 clipped = clamp(history, mean - 1.25 * deviation, mean + 1.25 * deviation);
+                // The further the history had to be clipped, the less of it is kept.
+                float moved = fireLuminance(abs(clipped.rgb - history.rgb)) / (0.02 + fireLuminance(mean.rgb)) + abs(clipped.a - history.a) * 2.0;
+                blend = fire.control.x / (1.0 + moved);
+                history = clipped;
+            }
+        }
+    }
+    vec4 result = expand(mix(current, history, blend));
+    if (any(isnan(result)) || any(isinf(result))) result = raw;
+    float haze = mix(info.x, historyHaze, min(blend, 0.8));
+    imageStore(historyColorOut, pixel, vec4(min(result.rgb, vec3(60000.0)), clamp(result.a, 0.0, 1.0)));
+    imageStore(historyInfoOut, pixel, vec4(isnan(haze) || isinf(haze) ? 0.0 : haze, info.yzw));
+}

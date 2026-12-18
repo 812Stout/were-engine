@@ -1,0 +1,2 @@
+low: METRICS vs 'ghost_ref_low.pfm': relMSE 0.03717, RMSE 3.353 (8-bit, tone mapped), PSNR 37.62 dB, SSIM 0.9896, mean luminance ratio 0.9886
+high: METRICS vs 'ghost_ref_high.pfm': relMSE 0.08680, RMSE 2.873 (8-bit, tone mapped), PSNR 38.96 dB, SSIM 0.9913, mean luminance ratio 0.9993

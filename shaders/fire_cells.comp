@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// Emitted power of the 8 x 16 x 8 light sampling cells of one fire volume.
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+#define FIRE_LIGHTS_ACCESS
+#include "fire_common.glsl"
+layout(push_constant) uniform Push { uint volume; } push;
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), grid = ivec3(8, 16, 8);
+    if (any(greaterThanEqual(c, grid))) return;
+    ivec3 size = ivec3(fire.volumes[push.volume].gridSize.xyz);
+    // The texels inside the cell (bounded: the grid's longest side is at most 128).
+    ivec3 lo = c * size / grid, hi = max((c + 1) * size / grid, lo + 1);
+    hi = min(hi, min(lo + 16, size));
+    float sum = 0.0;
+    for (int z = lo.z; z < hi.z; ++z)
+        for (int y = lo.y; y < hi.y; ++y)
+            for (int x = lo.x; x < hi.x; ++x)
+                sum += fireLuminance(texelFetch(fireMedium[nonuniformEXT(push.volume)], ivec3(x, y, z), 0).rgb);
+    ivec3 n = max(hi - lo, ivec3(1));
+    vec3 extent = fire.volumes[push.volume].extent.xyz;
+    float power = sum / float(n.x * n.y * n.z) * extent.x * extent.y * extent.z / float(FIRE_CELLS);
+    fireLights.cellPower[push.volume * uint(FIRE_CELLS) + uint(c.x + c.y * 8 + c.z * 128)] = isnan(power) || isinf(power) ? 0.0 : power;
+}

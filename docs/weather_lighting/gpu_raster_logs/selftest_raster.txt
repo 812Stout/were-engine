@@ -1,0 +1,425 @@
+[    0.005] [INFO ] [app     ] [main] Sponza Renderer starting (development build, asserts on, profiling on)
+[    0.006] [INFO ] [watchdog] [main] Main-thread hang watchdog: a process dump is written if no frame completes for 10 s (start-up: 120 s)
+[    0.116] [INFO ] [debug   ] [main] Debug font baked from 'C:/Windows/Fonts/consola.ttf' at 15 px (256x256 atlas)
+[    0.116] [INFO ] [vulkan  ] [main] Vulkan loader instance version 1.4.357
+[    0.173] [INFO ] [vulkan  ] [main] Instance created (validation: on, debug utils: on)
+[    0.175] [INFO ] [vulkan  ] [main] GPU 0: NVIDIA GeForce RTX 5060 Ti (discrete, Vulkan 1.4.357, 8106 MiB device-local)
+[    0.175] [INFO ] [vulkan  ] [main] Selected GPU 0: NVIDIA GeForce RTX 5060 Ti (driver 0x9b460000, queue family 0)
+[    0.227] [INFO ] [vulkan  ] [main] GPU hang diagnostics: checkpoints enabled (a device loss names the pass that was executing); device fault reports enabled (VK_EXT_device_fault)
+[    0.227] [INFO ] [vulkan  ] [main] Device created (anisotropy: true, wireframe: true, memory budget: true, buffer device address: true, timestamp bits: 64, timestamp period: 1 ns)
+[    0.227] [INFO ] [vulkan  ] [main] Hardware ray tracing: disabled on the command line
+[    0.227] [INFO ] [vulkan  ] [main] Texture compression: BC7 supported, BC5 supported; depth clamp: true, pipeline statistics: true
+[    0.248] [INFO ] [weather ] [main] Weather renderer ready: noise generated, 30.3 MiB of static images
+[    0.261] [INFO ] [profile ] [main] GPU profiler: 128 timestamp queries per frame, 64 valid bits, 1 ns per tick, pipeline statistics available
+[    0.261] [INFO ] [gpu     ] [main] GPU breadcrumbs enabled: every pass marks its start and completion in host memory (192 zones per frame, 2 frames); a GPU hang report names the pass the GPU stopped in
+[    0.263] [INFO ] [shadows ] [main] Shadow maps: 4 cascades of 2048x2048 D16 (32 MiB)
+[    0.491] [INFO ] [swapchain] [main] Swapchain 1600x900, 3 images, format 50, present mode fifo (vsync)
+[    0.497] [INFO ] [renderer] [main] Shading models: legacy Blinn-Phong, PBR (pbr_brdf.glsl) available
+[    0.497] [INFO ] [renderer] [main] Ray-traced shadows and path tracing: unavailable (disabled on the command line)
+[    0.498] [INFO ] [audio   ] [main] Audio disabled (--no-audio)
+[    0.503] [INFO ] [audio   ] [main] Audio assets in '<were>\assets\audio': 17 files (3 birds, 2 microphone wind, 9 footsteps, 2 doors, 1 clothing), 7 skipped
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/238806__onesoundtorulethemall__thunder8.wav (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/571551__fartmuffin__water-flowing-from-a-pipe-into-the-sewer.mp3 (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/652690__ayadrevis__thunder-strike.ogg (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/700358__sagamusix__rain-and-thunder-ambience.flac (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/744722__emulius__thunder-07.wav (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/877125__adamdavidsmith__ambience_rain_thunder.wav (folder not recognised)
+[    0.503] [INFO ] [audio   ] [main]   skipped: ambience/rain/water-in-sewer-6.wav (folder not recognised)
+[    0.503] [INFO ] [scene   ] [main] Loading 'assets/scenes/main1_sponza/NewSponza_Main_glTF_003.gltf'
+[    0.545] [INFO ] [scene   ] [main] Parsed glTF and loaded buffers in 0.04 s
+[    0.622] [INFO ] [scene   ] [main] Built geometry in 0.08 s: 2049137 vertices, 3747018 triangles, 405 primitives in 115 meshes
+[    0.643] [INFO ] [scene   ] [main] Tangent frames: bitangent follows +v on 0 materials, -v on 28
+[    0.643] [INFO ] [scene   ] [main] Scene graph: 115 mesh nodes, 405 instances (0 mirrored), 6 cameras, 24 lights, bounds (-16.2, -1.1, -9.4) .. (20.0, 18.8, 14.4)
+[    0.658] [INFO ] [scene   ] [worker-11] Textures prepared: 12/72
+[    0.666] [INFO ] [scene   ] [worker-10] Textures prepared: 24/72
+[    0.674] [INFO ] [scene   ] [worker-9] Textures prepared: 36/72
+[    0.682] [INFO ] [scene   ] [worker-10] Textures prepared: 48/72
+[    0.689] [INFO ] [scene   ] [worker-10] Textures prepared: 60/72
+[    0.695] [INFO ] [scene   ] [worker-10] Textures prepared: 72/72
+[    0.695] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    0.695] [INFO ] [scene   ] [main] Scene loaded in 0.19 s: 28 materials, 72 textures, 72 images
+[    0.858] [INFO ] [gpu     ] [main] Textures uploaded in 0.11 s: 72 textures (72 block compressed, up to 2048 px), 384 MiB of VRAM
+[    0.858] [INFO ] [gpu     ] [main] Scene uploaded in 0.16 s: 145 MiB geometry, 401 opaque + 4 blended draws
+[    0.858] [INFO ] [renderer] [main] Lighting: 23 point lights, sun direction from the scene's directional light (-0.55, 0.83, -0.11)
+[    1.051] [INFO ] [env     ] [main] Environment sampling table: 512x256 alias table (2.0 MiB) built in 7.3 ms
+[    1.060] [INFO ] [env     ] [main] Environment 'kloppenheim_05_4k.hdr': 4096x2048 equirect, average luminance 0.807, peak 122320, brightest direction (0.22, 0.96, 0.16)
+[    1.060] [INFO ] [env     ] [main] Sun disc in the HDR: 1675 pixels above luminance 32, irradiance 6.64 (rgb 7.03 6.58 6.06); sky irradiance on an upward surface 1.43. The irradiance map excludes the sun; the directional light can carry it instead.
+[    1.060] [INFO ] [env     ] [main] Environment maps generated in 0.03 s (decode 0.17 s): cube 1024px x 11 mips, irradiance 32px, prefiltered 256px x 6 mips, BRDF LUT 256px (71 MiB)
+[    1.505] [INFO ] [explore ] [main] Collision world: 3747018 triangles (8140 non-opaque: sound only), 2097151 BVH nodes, 159 MiB, built in 445 ms
+[    1.511] [INFO ] [weather ] [main] Scene ground level -0.12 (scene units), 0 authored drains (none in NewSponza_Main_glTF_003_drains.txt), hydrology grid building on its worker
+[    1.511] [INFO ] [audio   ] [main] Footstep surfaces from material names: 14 concrete, 1 dirt, 2 tile, 2 wood; 9 materials use the fallback surface; 0 overrides from '<were>\assets\audio_config\NewSponza_Main_glTF_003_surfaces.txt'
+[    1.515] [INFO ] [audio   ] [main] Audio emitters: 7 bird emitters (placed automatically); walkable level -0.12 m; candidates: 1158 rooftop, 0 tree
+[    1.515] [INFO ] [profile ] [main] ---- CPU profile: startup (frame 1, 1012.21 ms wall) ----
+[    1.515] [INFO ] [profile ] [main] [main] total 1012.20 ms (0.00 ms idle)
+[    1.515] [INFO ] [profile ] [main]   Startup                                     1012.201 ms  x1
+[    1.515] [INFO ] [profile ] [main]     Load Scene                                 196.440 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Parse glTF JSON                            4.596 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Load glTF Buffers                         32.039 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Build Mesh Geometry                       76.867 ms  x115
+[    1.515] [INFO ] [profile ] [main]       Load Scene Textures                       51.857 ms  x1
+[    1.515] [INFO ] [profile ] [main]         Wait For Texture Workers                51.040 ms  x1
+[    1.515] [INFO ] [profile ] [main]     Upload Scene To GPU                        158.515 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Create GPU Scene                         158.406 ms  x1
+[    1.515] [INFO ] [profile ] [main]         Upload Geometry                         47.289 ms  x1
+[    1.515] [INFO ] [profile ] [main]         Upload Textures                        110.867 ms  x1
+[    1.515] [INFO ] [profile ] [main]     Load Environment                           201.718 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Decode HDR                               123.495 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Convert HDR To Half                       27.922 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Build Environment Sampling Table           7.262 ms  x1
+[    1.515] [INFO ] [profile ] [main]     Collision World                            455.059 ms  x1
+[    1.515] [INFO ] [profile ] [main]       Build Collision World                    446.783 ms  x1
+[    1.515] [INFO ] [profile ] [main] [worker-0] total 48.04 ms (0.00 ms idle)
+[    1.515] [INFO ] [profile ] [main]   Load Texture                                  48.043 ms  x5
+[    1.515] [INFO ] [profile ] [main]     Read Texture Cache                          47.995 ms  x5
+[    1.515] [INFO ] [profile ] [main] [worker-6] total 50.56 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  50.557 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          50.511 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-10] total 50.19 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  50.194 ms  x7
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          50.119 ms  x7
+[    1.516] [INFO ] [profile ] [main] [worker-3] total 50.00 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  50.001 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          49.952 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-4] total 50.17 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  50.165 ms  x7
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          50.109 ms  x7
+[    1.516] [INFO ] [profile ] [main] [worker-5] total 47.00 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  47.004 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          46.959 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-1] total 47.59 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  47.587 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          47.533 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-7] total 45.22 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  45.217 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          45.181 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-8] total 45.24 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  45.237 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          45.215 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-9] total 49.22 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  49.224 ms  x7
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          49.168 ms  x7
+[    1.516] [INFO ] [profile ] [main] [worker-2] total 46.33 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  46.332 ms  x6
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          46.305 ms  x6
+[    1.516] [INFO ] [profile ] [main] [worker-11] total 39.67 ms (0.00 ms idle)
+[    1.516] [INFO ] [profile ] [main]   Load Texture                                  39.674 ms  x4
+[    1.516] [INFO ] [profile ] [main]     Read Texture Cache                          39.631 ms  x4
+[    1.538] [INFO ] [ui      ] [main] Dear ImGui 1.93.0 initialized (F10 toggles the developer interface; layout in '<were>\build\dev\bin\imgui_layout.ini')
+[    1.538] [INFO ] [app     ] [main] Start-up 1.42 s: scene load 0.20 s, GPU upload 0.16 s, environment 0.20 s
+[    1.538] [INFO ] [app     ] [main] Controls: hold right mouse (or Tab) for mouse look, WASD move, Q/E down/up, Shift fast, wheel speed, 1-9 scene cameras, Esc quit; X exploration mode (WASD walk, Shift sprint, Ctrl crouch, Space jump, Esc releases the mouse, left click captures it)
+[    1.538] [INFO ] [app     ] [main] Debug keys: F1 overlay, F2 scene debug draw, F3 material view, F4 wireframe, F5 dump profile, F6 shadows, F7 FXAA, F8 shadow map preview, F9 shading model, F10 developer UI, +/- exposure, F freeze culling frustum, G drop marker, C culling, K vertex colours, P profiling, V vsync, F12 screenshot
+[    1.538] [INFO ] [app     ] [main] Ray tracing keys: T rasterizer / path tracer, R restart accumulation, H shadow technique, J parallax occlusion mapping
+[    1.586] [INFO ] [selftest] [main] frame 10: full overlay, scene debug draw, cascade bounds, light ranges, developer UI
+[    1.615] [INFO ] [selftest] [main] frame 15: developer UI tab 0
+[    1.668] [INFO ] [selftest] [main] frame 25: developer UI tab 1
+[    1.702] [INFO ] [selftest] [main] frame 30: resize window to 1280x720
+[    1.727] [INFO ] [swapchain] [main] Swapchain 1280x720, 3 images, format 50, present mode fifo (vsync)
+[    1.733] [INFO ] [window  ] [main] framebuffer 1280x720
+[    1.750] [INFO ] [selftest] [main] frame 35: developer UI tab 2
+[    1.796] [INFO ] [selftest] [main] frame 40: debug view 'lit'
+[    1.812] [INFO ] [selftest] [main] frame 43: debug view 'albedo'
+[    1.823] [INFO ] [selftest] [main] frame 45: developer UI tab 3
+[    1.828] [INFO ] [selftest] [main] frame 46: debug view 'normal (mapped)'
+[    1.845] [INFO ] [selftest] [main] frame 49: debug view 'normal (geometry)'
+[    1.861] [INFO ] [selftest] [main] frame 52: debug view 'roughness'
+[    1.878] [INFO ] [selftest] [main] frame 55: developer UI tab 4
+[    1.878] [INFO ] [selftest] [main] frame 55: debug view 'metallic'
+[    1.896] [INFO ] [selftest] [main] frame 58: debug view 'uv'
+[    1.911] [INFO ] [selftest] [main] frame 61: debug view 'lighting only'
+[    1.928] [INFO ] [selftest] [main] frame 64: debug view 'occlusion'
+[    1.934] [INFO ] [selftest] [main] frame 65: developer UI tab 5
+[    1.945] [INFO ] [selftest] [main] frame 67: debug view 'emissive'
+[    1.962] [INFO ] [selftest] [main] frame 70: debug view 'shadow cascades'
+[    1.978] [INFO ] [selftest] [main] frame 73: debug view 'sun visibility'
+[    1.989] [INFO ] [selftest] [main] frame 75: developer UI tab 6
+[    1.995] [INFO ] [selftest] [main] frame 76: debug view 'texture mip level'
+[    2.011] [INFO ] [selftest] [main] frame 79: debug view 'point light influence'
+[    2.028] [INFO ] [selftest] [main] frame 82: debug view 'overdraw'
+[    2.045] [INFO ] [selftest] [main] frame 85: developer UI tab 7
+[    2.045] [INFO ] [selftest] [main] frame 85: debug view 'ray-traced sun visibility'
+[    2.058] [INFO ] [selftest] [main] frame 88: debug view 'shadow map vs ray traced'
+[    2.078] [INFO ] [selftest] [main] frame 91: debug view 'ray count'
+[    2.095] [INFO ] [selftest] [main] frame 94: debug view 'path tracer sample count'
+[    2.100] [INFO ] [selftest] [main] frame 95: developer UI tab 8
+[    2.112] [INFO ] [selftest] [main] frame 97: debug view 'parallax height'
+[    2.128] [INFO ] [selftest] [main] frame 100: debug view 'parallax UV displacement'
+[    2.145] [INFO ] [selftest] [main] frame 103: debug view 'path tracer raw samples'
+[    2.162] [INFO ] [selftest] [main] frame 106: debug view 'path tracer temporal accumulation'
+[    2.179] [INFO ] [selftest] [main] frame 109: debug view 'denoiser variance'
+[    2.195] [INFO ] [selftest] [main] frame 112: debug view 'denoiser history length'
+[    2.212] [INFO ] [selftest] [main] frame 115: debug view 'motion vectors'
+[    2.229] [INFO ] [selftest] [main] frame 118: debug view 'depth'
+[    2.240] [INFO ] [selftest] [main] frame 120: debug view back to lit, wireframe on
+[    2.245] [INFO ] [selftest] [main] frame 121: debug view 'direct lighting'
+[    2.265] [INFO ] [selftest] [main] frame 124: debug view 'indirect lighting'
+[    2.287] [INFO ] [selftest] [main] frame 127: debug view 'acceleration structure instances'
+[    2.304] [INFO ] [selftest] [main] frame 130: wireframe off, vsync off
+[    2.322] [INFO ] [swapchain] [main] Swapchain 1280x720, 3 images, format 50, present mode immediate
+[    2.372] [INFO ] [selftest] [main] frame 140: freeze culling frustum and turn the camera
+[    2.430] [INFO ] [selftest] [main] frame 155: unfreeze culling, culling off
+[    2.471] [INFO ] [selftest] [main] frame 165: culling on, profiling off
+[    2.505] [INFO ] [selftest] [main] frame 175: profiling on, timed debug primitives of every type
+[    2.556] [INFO ] [selftest] [main] frame 190: screenshot of the debug primitives
+[    2.692] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_primitives.png' (1280x720)
+[    2.740] [INFO ] [selftest] [main] frame 205: resize window to 1920x1080
+[    2.753] [INFO ] [swapchain] [main] Swapchain 1920x1061, 3 images, format 50, present mode immediate
+[    2.761] [INFO ] [window  ] [main] framebuffer 1920x1061
+[    2.793] [INFO ] [selftest] [main] frame 215: switch to scene camera 3
+[    2.793] [INFO ] [app     ] [main] Camera 3 'PhysCamera004' at (-9.59, 6.92, 5.35)
+[    2.834] [INFO ] [selftest] [main] frame 225: minimize window
+[    2.841] [INFO ] [window  ] [main] window focused -> unfocused after 2.8 s (framebuffer 1920x1061)
+[    2.841] [INFO ] [window  ] [main] window unfocused -> minimized after 0.0 s (framebuffer 1920x1061); rendering paused (no GPU work is submitted while minimized)
+[    2.841] [INFO ] [window  ] [main] framebuffer 0x0
+[    2.845] [INFO ] [selftest] [main] restoring minimized window
+[    2.852] [INFO ] [window  ] [main] window minimized (gained focus)
+[    2.852] [INFO ] [window  ] [main] window minimized (restored, framebuffer still empty)
+[    2.852] [INFO ] [window  ] [main] window minimized -> focused after 0.0 s (framebuffer 1920x1061); rendering resumed
+[    2.865] [INFO ] [swapchain] [main] Swapchain 1920x1061, 3 images, format 50, present mode immediate
+[    2.934] [INFO ] [selftest] [main] frame 240: vsync on, compact overlay
+[    2.949] [INFO ] [swapchain] [main] Swapchain 1920x1061, 3 images, format 50, present mode fifo (vsync)
+[    2.990] [INFO ] [selftest] [main] frame 250: shadows: 2 cascades, 1024 px (map recreated), PCF radius 2, stabilization off
+[    2.996] [INFO ] [shadows ] [main] Shadow maps: 4 cascades of 1024x1024 D16 (8 MiB)
+[    3.101] [INFO ] [selftest] [main] frame 265: shadows: 4 cascades, 4096 px (map recreated), stabilization on, shadow map preview
+[    3.113] [INFO ] [shadows ] [main] Shadow maps: 4 cascades of 4096x4096 D16 (128 MiB)
+[    3.159] [INFO ] [selftest] [main] frame 275: screenshot with shadow map preview
+[    3.508] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_shadows.png' (1920x1061)
+[    3.552] [INFO ] [selftest] [main] frame 285: shadows off (preview must disappear)
+[    3.598] [INFO ] [selftest] [main] frame 295: shadows on at 2048 px, FXAA off
+[    3.611] [INFO ] [shadows ] [main] Shadow maps: 4 cascades of 2048x2048 D16 (32 MiB)
+[    3.652] [INFO ] [selftest] [main] frame 305: FXAA on, Reinhard tone mapping, exposure +1 EV
+[    3.709] [INFO ] [selftest] [main] frame 315: ACES, exposure 0, environment lighting and sky off
+[    3.764] [INFO ] [selftest] [main] frame 325: environment lighting and sky on, request PBR shading
+[    3.764] [INFO ] [app     ] [main] Shading model: PBR (pbr_brdf.glsl)
+[    3.797] [INFO ] [selftest] [main] frame 330: GPU validation of the BRDF (pbr_brdf.glsl)
+[    3.907] [INFO ] [brdf    ] [main] BRDF validation: D normalization 0.9900 / 0.9996 / 1.0000 / 1.0000 / 1.0000 / 1.0000 (roughness 0.045 .. 1)
+[    3.907] [INFO ] [brdf    ] [main] BRDF validation: max specular albedo (F0 = 1) 1.0000 / 1.0000 / 0.9958 / 0.9159 / 0.8480 / 0.7601
+[    3.907] [INFO ] [brdf    ] [main] BRDF validation: max specular + diffuse albedo (white dielectric) 0.9658 / 0.9544 / 0.9198 / 0.9145 / 0.9033 / 0.8911
+[    3.907] [INFO ] [brdf    ] [main] BRDF validation PASSED: 55 of 55 checks passed in 110 ms (4096 samples per estimate)
+[    3.926] [INFO ] [selftest] [main] frame 335: settings file round trip
+[    3.927] [INFO ] [settings] [main] Saved 132 settings to '<were>\build\dev\bin\selftest_settings.ini'
+[    3.933] [INFO ] [settings] [main] Loaded 132 settings from '<were>\build\dev\bin\selftest_settings.ini'
+[    3.933] [INFO ] [selftest] [main] settings round trip OK (132 settings)
+[    3.974] [INFO ] [selftest] [main] frame 345: texture reload at 1024 px (BC compressed)
+[    3.974] [INFO ] [app     ] [main] Reloading textures: size cap 1024, compression on
+[    4.040] [INFO ] [scene   ] [worker-5] Textures prepared: 12/72
+[    4.096] [INFO ] [scene   ] [worker-9] Textures prepared: 24/72
+[    4.160] [INFO ] [scene   ] [worker-5] Textures prepared: 36/72
+[    4.218] [INFO ] [scene   ] [worker-7] Textures prepared: 48/72
+[    4.263] [INFO ] [scene   ] [worker-11] Textures prepared: 60/72
+[    4.317] [INFO ] [scene   ] [worker-11] Textures prepared: 72/72
+[    4.317] [INFO ] [scene   ] [main] Prepared 72 textures in 0.34 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 96 MiB with mips, size cap 1024, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    4.349] [INFO ] [gpu     ] [main] Textures uploaded in 0.03 s: 72 textures (72 block compressed, up to 1024 px), 96 MiB of VRAM
+[    4.392] [INFO ] [selftest] [main] frame 355: texture reload at 2048 px
+[    4.393] [INFO ] [app     ] [main] Reloading textures: size cap 2048, compression on
+[    4.406] [INFO ] [scene   ] [worker-1] Textures prepared: 12/72
+[    4.414] [INFO ] [scene   ] [worker-5] Textures prepared: 24/72
+[    4.422] [INFO ] [scene   ] [worker-9] Textures prepared: 36/72
+[    4.430] [INFO ] [scene   ] [worker-3] Textures prepared: 48/72
+[    4.437] [INFO ] [scene   ] [worker-3] Textures prepared: 60/72
+[    4.444] [INFO ] [scene   ] [worker-10] Textures prepared: 72/72
+[    4.444] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    4.580] [INFO ] [gpu     ] [main] Textures uploaded in 0.14 s: 72 textures (72 block compressed, up to 2048 px), 384 MiB of VRAM
+[    4.631] [INFO ] [selftest] [main] frame 365: overlay off, all debug drawing off, developer UI hidden (debug and UI passes must disappear)
+[    4.719] [INFO ] [selftest] [main] frame 380: screenshot with all debug output off
+[    5.165] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_clean.png' (1920x1061)
+[    5.180] [INFO ] [selftest] [main] frame 385: log GPU profile (must contain no Debug Draw or Developer UI scope)
+[    5.180] [INFO ] [profile ] [main] ---- GPU profile: debug off (3.882 ms) ----
+[    5.180] [INFO ] [profile ] [main]   Frame                                          3.882 ms  (avg 3.826)
+[    5.180] [INFO ] [profile ] [main]     Shadows                                      2.146 ms  (avg 1.955)
+[    5.180] [INFO ] [profile ] [main]       Cascade 0                                  0.430 ms  (avg 0.242)
+[    5.180] [INFO ] [profile ] [main]       Cascade 1                                  0.656 ms  (avg 0.568)
+[    5.180] [INFO ] [profile ] [main]       Cascade 2                                  0.509 ms  (avg 0.558)
+[    5.180] [INFO ] [profile ] [main]       Cascade 3                                  0.549 ms  (avg 0.587)
+[    5.180] [INFO ] [profile ] [main]     Scene Pass                                   1.650 ms  (avg 1.702)
+[    5.180] [INFO ] [profile ] [main]       Scene Opaque                               1.417 ms  (avg 1.463)
+[    5.180] [INFO ] [profile ] [main]       Sky                                        0.000 ms  (avg 0.000)
+[    5.180] [INFO ] [profile ] [main]       Scene Transparent                          0.225 ms  (avg 0.230)
+[    5.180] [INFO ] [profile ] [main]     Tonemap                                      0.023 ms  (avg 0.023)
+[    5.180] [INFO ] [profile ] [main]     FXAA                                         0.059 ms  (avg 0.059)
+[    5.180] [INFO ] [profile ] [main]   pipeline statistics [Shadows]: 34765803 IA vertices, 11588601 IA primitives, 13098292 VS invocations, 10391099 clipped primitives, 0 FS invocations
+[    5.180] [INFO ] [profile ] [main]   pipeline statistics [Scene]: 8214672 IA vertices, 2738224 IA primitives, 3137773 VS invocations, 2198971 clipped primitives, 4835643 FS invocations
+[    5.230] [INFO ] [selftest] [main] frame 395: full overlay and developer UI again
+[    5.369] [INFO ] [selftest] [main] frame 420: screenshot with the developer UI
+[    5.711] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_ui.png' (1920x1061)
+[    5.750] [INFO ] [selftest] [main] frame 430: acceleration structures
+[    5.751] [INFO ] [selftest] [main]   hardware ray tracing unavailable (disabled on the command line): ray tracing steps fall back to rasterization
+[    5.780] [INFO ] [selftest] [main] frame 435: shadow technique: ray traced (hard, 1 ray per fragment)
+[    5.780] [INFO ] [app     ] [main] Camera 1 'PhysCamera002' at (10.53, 7.35, 1.53)
+[    5.825] [INFO ] [selftest] [main] frame 443: ray-traced shadows active, no shadow map pass
+[    5.825] [INFO ] [selftest] [main]   ok: ray queries not in use (unavailable)
+[    5.825] [INFO ] [selftest] [main]   ok: shadow maps rendered as the fallback
+[    6.162] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_rt_shadows.png' (1920x1061)
+[    6.189] [INFO ] [selftest] [main] frame 450: soft ray-traced shadows: 8 rays over a 1 degree sun
+[    6.223] [INFO ] [selftest] [main] frame 458: shadow technique: split-screen comparison
+[    6.269] [INFO ] [selftest] [main] frame 466: comparison renders both techniques
+[    6.269] [INFO ] [selftest] [main]   ok: shadow maps and ray queries in the same frame
+[    6.606] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_shadow_compare.png' (1920x1061)
+[    6.622] [INFO ] [selftest] [main] frame 470: shadow difference view
+[    6.645] [INFO ] [selftest] [main] frame 476: back to shadow maps, lit; start the shadow timing experiment
+[    6.645] [INFO ] [measure ] [main] Starting shadow timing experiment: 2 variants, 8 + 24 frames each
+[    7.003] [INFO ] [measure ] [main] MEASURE shadows [shadows off]: GPU frame 2.100 ms, scene pass 1.961 ms, shadow map pass 0.000 ms (24 frames, 1920x1061)
+[    7.003] [INFO ] [measure ] [main] MEASURE shadows [cascaded shadow maps]: GPU frame 4.191 ms, scene pass 2.001 ms, shadow map pass 2.068 ms (24 frames, 1920x1061)
+[    7.003] [INFO ] [measure ] [main] MEASURE shadows cost over no shadows: shadow maps +2.091 ms (ray tracing unavailable)
+[    7.225] [INFO ] [selftest] [main] frame 580: shadow timing experiment finished
+[    7.225] [INFO ] [selftest] [main]   ok: experiment completed and restored the settings
+[    7.225] [INFO ] [selftest] [main]   ok: shadow map variant measured a shadow pass
+[    7.225] [INFO ] [selftest] [main]   ok: settings restored
+[    7.253] [INFO ] [selftest] [main] frame 585: parallax mapping: nothing to do without height data
+[    7.253] [INFO ] [selftest] [main]   ok: no material has a height map by default (Sponza ships none), parallax mapping inactive
+[    7.804] [INFO ] [selftest] [main]   ok: normal map 'ornament_01_Normal.png' refused as height data
+[    7.831] [INFO ] [selftest] [main] frame 590: parallax mapping: procedural test material on the floor (textures re-uploaded)
+[    7.831] [INFO ] [app     ] [main] Reloading textures: size cap 2048, compression on
+[    8.048] [INFO ] [pom     ] [main] Procedural test material (paving stones, 1024 px) applied to material 'floor_01' (2.80 m per UV unit, bitangent sign -1)
+[    8.057] [INFO ] [scene   ] [worker-11] Textures prepared: 12/72
+[    8.065] [INFO ] [scene   ] [worker-7] Textures prepared: 24/72
+[    8.075] [INFO ] [scene   ] [worker-9] Textures prepared: 36/72
+[    8.082] [INFO ] [scene   ] [worker-7] Textures prepared: 48/72
+[    8.090] [INFO ] [scene   ] [worker-7] Textures prepared: 60/72
+[    8.098] [INFO ] [scene   ] [worker-7] Textures prepared: 72/72
+[    8.098] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    8.201] [INFO ] [gpu     ] [main] Textures uploaded in 0.10 s: 75 textures (72 block compressed, up to 2048 px), 400 MiB of VRAM
+[    8.213] [INFO ] [app     ] [main] Camera 0 'PhysCamera001' at (-8.81, 1.59, -0.86)
+[    8.251] [INFO ] [selftest] [main] frame 600: parallax mapping active
+[    8.251] [INFO ] [selftest] [main]   ok: one material has a height map and parallax mapping runs
+[    8.463] [INFO ] [renderer] [main] Screenshot written: '<were>\build\dev\bin\screenshots\selftest_pom.png' (1920x1061)
+[    8.474] [INFO ] [selftest] [main] frame 604: parallax debug view: height
+[    8.488] [INFO ] [selftest] [main] frame 608: parallax debug view: UV displacement
+[    8.502] [INFO ] [selftest] [main] frame 612: lit; Ultra preset without self-shadowing
+[    8.530] [INFO ] [selftest] [main] frame 616: Low preset, manual override to 6-20 layers, self-shadowing on
+[    8.551] [INFO ] [selftest] [main] frame 620: external height map: write a greyscale PNG and assign it to a wall material
+[    8.552] [INFO ] [selftest] [main]   ok: height map file written
+[    8.552] [INFO ] [app     ] [main] Reloading textures: size cap 2048, compression on
+[    8.558] [INFO ] [pom     ] [main] Height map 'selftest_height.png' (256x256) assigned to material 'brickwall_02' (scale 1.00, 2.85 m per UV unit)
+[    8.774] [INFO ] [pom     ] [main] Procedural test material (paving stones, 1024 px) applied to material 'floor_01' (2.80 m per UV unit, bitangent sign -1)
+[    8.784] [INFO ] [scene   ] [worker-10] Textures prepared: 12/72
+[    8.798] [INFO ] [scene   ] [worker-0] Textures prepared: 24/72
+[    8.805] [INFO ] [scene   ] [worker-1] Textures prepared: 36/72
+[    8.814] [INFO ] [scene   ] [worker-0] Textures prepared: 48/72
+[    8.822] [INFO ] [scene   ] [worker-0] Textures prepared: 60/72
+[    8.825] [INFO ] [scene   ] [worker-6] Textures prepared: 72/72
+[    8.826] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    8.932] [INFO ] [gpu     ] [main] Textures uploaded in 0.11 s: 76 textures (72 block compressed, up to 2048 px), 400 MiB of VRAM
+[    8.978] [INFO ] [selftest] [main] frame 630: external height map in use
+[    8.978] [INFO ] [selftest] [main]   ok: two materials have height maps now
+[    8.995] [INFO ] [selftest] [main] frame 632: parallax timing experiment (High preset)
+[    8.995] [INFO ] [measure ] [main] Starting parallax mapping timing experiment: 2 variants, 8 + 24 frames each
+[    9.352] [INFO ] [measure ] [main] MEASURE parallax [parallax mapping off]: GPU frame 2.465 ms, scene pass 0.535 ms (24 frames, 1920x1061)
+[    9.352] [INFO ] [measure ] [main] MEASURE parallax [parallax mapping on]: GPU frame 3.662 ms, scene pass 1.734 ms (24 frames, 1920x1061)
+[    9.352] [INFO ] [measure ] [main] MEASURE parallax cost: +1.198 ms per frame (16-64 layers, self-shadowing on, 2 materials with height maps)
+[    9.396] [INFO ] [selftest] [main] frame 704: parallax timing experiment finished; remove the external height map
+[    9.396] [INFO ] [selftest] [main]   ok: experiment completed
+[    9.396] [INFO ] [app     ] [main] Reloading textures: size cap 2048, compression on
+[    9.616] [INFO ] [pom     ] [main] Procedural test material (paving stones, 1024 px) applied to material 'floor_01' (2.80 m per UV unit, bitangent sign -1)
+[    9.625] [INFO ] [scene   ] [worker-8] Textures prepared: 12/72
+[    9.634] [INFO ] [scene   ] [worker-0] Textures prepared: 24/72
+[    9.646] [INFO ] [scene   ] [worker-10] Textures prepared: 36/72
+[    9.654] [INFO ] [scene   ] [worker-10] Textures prepared: 48/72
+[    9.662] [INFO ] [scene   ] [worker-10] Textures prepared: 60/72
+[    9.666] [INFO ] [scene   ] [worker-10] Textures prepared: 72/72
+[    9.667] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[    9.774] [INFO ] [gpu     ] [main] Textures uploaded in 0.11 s: 75 textures (72 block compressed, up to 2048 px), 400 MiB of VRAM
+[    9.817] [INFO ] [selftest] [main] frame 712: renderer: path tracing, reference accumulation (1 spp per frame, 3 bounces)
+[    9.817] [INFO ] [selftest] [main]   ok: only the test material keeps a height map
+[    9.817] [INFO ] [app     ] [main] Camera 1 'PhysCamera002' at (10.53, 7.35, 1.53)
+[    9.882] [INFO ] [selftest] [main] frame 724: accumulation is progressing
+[    9.882] [INFO ] [selftest] [main]   ok: path tracing unavailable: the rasterizer keeps rendering
+[    9.892] [INFO ] [selftest] [main] frame 726: move the camera (accumulation must restart)
+[    9.906] [INFO ] [selftest] [main] frame 729: camera reset
+[    9.916] [INFO ] [selftest] [main] frame 731: hide the developer UI, change the overlay, exposure and tone mapper, toggle profiling (no restart)
+[    9.956] [INFO ] [selftest] [main] frame 737: show the developer UI again, restore profiling
+[    9.975] [INFO ] [selftest] [main] frame 741: no restart from UI, overlay, profiling or post-processing changes
+[    9.984] [INFO ] [selftest] [main] frame 743: path tracing settings change: 6 bounces, 2 spp per frame
+[    9.999] [INFO ] [selftest] [main] frame 746: settings reset
+[   10.021] [INFO ] [selftest] [main] frame 748: lighting change: environment intensity 1.5
+[   10.034] [INFO ] [selftest] [main] frame 751: lighting reset
+[   10.049] [INFO ] [selftest] [main] frame 754: material change: remove the test material (textures re-uploaded)
+[   10.049] [INFO ] [app     ] [main] Reloading textures: size cap 2048, compression on
+[   10.062] [INFO ] [scene   ] [worker-3] Textures prepared: 12/72
+[   10.070] [INFO ] [scene   ] [worker-0] Textures prepared: 24/72
+[   10.077] [INFO ] [scene   ] [worker-6] Textures prepared: 36/72
+[   10.085] [INFO ] [scene   ] [worker-8] Textures prepared: 48/72
+[   10.093] [INFO ] [scene   ] [worker-8] Textures prepared: 60/72
+[   10.101] [INFO ] [scene   ] [worker-8] Textures prepared: 72/72
+[   10.101] [INFO ] [scene   ] [main] Prepared 72 textures in 0.05 s (72 from cache, 0 failed): 49 BC7, 23 BC5, 0 BC1/BC3 (DDS), 0 RGBA8, 384 MiB with mips, size cap 2048, BC7 quality 43.2 dB PSNR (top mips, RGB)
+[   10.203] [INFO ] [gpu     ] [main] Textures uploaded in 0.10 s: 72 textures (72 block compressed, up to 2048 px), 384 MiB of VRAM
+[   10.228] [INFO ] [selftest] [main] frame 757: material reset
+[   10.236] [INFO ] [selftest] [main] frame 759: path tracer view: albedo
+[   10.256] [INFO ] [selftest] [main] frame 763: path tracer view: normals
+[   10.273] [INFO ] [selftest] [main] frame 767: path tracer view: roughness
+[   10.291] [INFO ] [selftest] [main] frame 771: path tracer view: ray count
+[   10.319] [INFO ] [selftest] [main] frame 775: path tracer view: sample count
+[   10.342] [INFO ] [selftest] [main] frame 779: lit; resize to 1280x720 while path tracing
+[   10.372] [INFO ] [swapchain] [main] Swapchain 1280x720, 3 images, format 50, present mode fifo (vsync)
+[   10.388] [INFO ] [window  ] [main] framebuffer 1280x720
+[   10.429] [INFO ] [selftest] [main] frame 790: resize reset
+[   10.446] [INFO ] [selftest] [main] frame 792: minimize window while path tracing
+[   10.452] [INFO ] [window  ] [main] window focused -> unfocused after 7.6 s (framebuffer 1280x720)
+[   10.452] [INFO ] [window  ] [main] window unfocused -> minimized after 0.0 s (framebuffer 1280x720); rendering paused (no GPU work is submitted while minimized)
+[   10.452] [INFO ] [window  ] [main] framebuffer 0x0
+[   10.562] [INFO ] [selftest] [main] restoring minimized window
+[   10.567] [INFO ] [window  ] [main] window minimized (gained focus)
+[   10.568] [INFO ] [window  ] [main] window minimized (restored, framebuffer still empty)
+[   10.568] [INFO ] [window  ] [main] window minimized -> focused after 0.1 s (framebuffer 1280x720); rendering resumed
+[   10.579] [INFO ] [swapchain] [main] Swapchain 1280x720, 3 images, format 50, present mode fifo (vsync)
+[   10.622] [INFO ] [selftest] [main] frame 800: sample limit: stop 12 samples from now; explicit reset button
+[   10.729] [INFO ] [selftest] [main] frame 820: sample limit reached
+[   10.752] [INFO ] [selftest] [main] frame 824: sun sampling variants: BSDF sampling only, then next-event estimation without MIS
+[   10.791] [INFO ] [selftest] [main] frame 828: next-event estimation without MIS, no Russian roulette, radiance clamp 10
+[   10.824] [INFO ] [selftest] [main] frame 832: non-deterministic seeds, direct lighting only (0 bounces)
+[   10.846] [INFO ] [selftest] [main] frame 836: back to rasterization with ray-traced shadows; resize to 1920x1080
+[   10.870] [INFO ] [swapchain] [main] Swapchain 1920x1061, 3 images, format 50, present mode fifo (vsync)
+[   10.887] [INFO ] [window  ] [main] framebuffer 1920x1061
+[   10.958] [INFO ] [selftest] [main] frame 848: rasterizer restored
+[   10.958] [INFO ] [selftest] [main]   ok: scene pass renders again
+[   10.958] [INFO ] [selftest] [main]   ok: shadow maps (fallback)
+[   10.958] [INFO ] [selftest] [main]   ok: no height maps left
+[   10.981] [INFO ] [selftest] [main] frame 852: Phase 3 settings round trip
+[   10.982] [INFO ] [settings] [main] Saved 132 settings to '<were>\build\dev\bin\selftest_settings.ini'
+[   10.989] [INFO ] [settings] [main] Loaded 132 settings from '<were>\build\dev\bin\selftest_settings.ini'
+[   10.989] [INFO ] [selftest] [main]   ok: ray tracing and parallax settings persisted (132 settings)
+[   11.024] [INFO ] [selftest] [main] frame 860: ray tracing tab
+[   11.080] [INFO ] [selftest] [main] frame 870: Phase 4 steps need hardware ray tracing: skipped
+[   12.525] [INFO ] [app     ] [main] Exiting after 1130 frames. Last frame: 289 draw calls, 3069474 triangles, 289/405 draws visible, 1182 shadow draw calls
+[   12.525] [INFO ] [app     ] [main] Frame time: avg 5.556 ms, min 3.789 ms, max 16.986 ms (180.0 fps)
+[   12.525] [INFO ] [profile ] [main] ---- CPU profile: last frame (frame 1133, 5.53 ms wall) ----
+[   12.525] [INFO ] [profile ] [main] [main] total 5.52 ms (1.46 ms idle)
+[   12.525] [INFO ] [profile ] [main]   Frame                                          5.525 ms  x1
+[   12.525] [INFO ] [profile ] [main]     Poll Events                                  0.010 ms  x1
+[   12.525] [INFO ] [profile ] [main]     Update                                       0.004 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Weather                                    0.002 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Audio                                      0.001 ms  x1
+[   12.525] [INFO ] [profile ] [main]     Build Debug Draw                             0.141 ms  x1
+[   12.525] [INFO ] [profile ] [main]     Build Developer UI                           0.110 ms  x1
+[   12.525] [INFO ] [profile ] [main]     Render                                       5.257 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Wait For GPU                               1.377 ms  x1  (idle)
+[   12.525] [INFO ] [profile ] [main]       Acquire Image                              0.009 ms  x1  (idle)
+[   12.525] [INFO ] [profile ] [main]       Upload Debug Geometry                      0.038 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Fit Shadow Cascades                        0.002 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Record Commands                            3.636 ms  x1
+[   12.525] [INFO ] [profile ] [main]         Record Shadow Passes                     2.668 ms  x1
+[   12.525] [INFO ] [profile ] [main]         Frustum Cull                             0.006 ms  x1
+[   12.525] [INFO ] [profile ] [main]         Record Scene Draws                       0.737 ms  x1
+[   12.525] [INFO ] [profile ] [main]         Record Debug Draws                       0.027 ms  x1
+[   12.525] [INFO ] [profile ] [main]         Record Developer UI                      0.049 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Submit                                     0.092 ms  x1
+[   12.525] [INFO ] [profile ] [main]       Present                                    0.074 ms  x1  (idle)
+[   12.525] [INFO ] [profile ] [main] ---- GPU profile: last collected frame (4.232 ms) ----
+[   12.525] [INFO ] [profile ] [main]   Frame                                          4.232 ms  (avg 4.256)
+[   12.525] [INFO ] [profile ] [main]     Shadows                                      2.073 ms  (avg 2.093)
+[   12.525] [INFO ] [profile ] [main]       Cascade 0                                  0.274 ms  (avg 0.274)
+[   12.525] [INFO ] [profile ] [main]       Cascade 1                                  0.718 ms  (avg 0.677)
+[   12.525] [INFO ] [profile ] [main]       Cascade 2                                  0.520 ms  (avg 0.561)
+[   12.525] [INFO ] [profile ] [main]       Cascade 3                                  0.560 ms  (avg 0.580)
+[   12.525] [INFO ] [profile ] [main]     Scene Pass                                   2.027 ms  (avg 2.031)
+[   12.525] [INFO ] [profile ] [main]       Scene Opaque                               1.791 ms  (avg 1.794)
+[   12.525] [INFO ] [profile ] [main]       Sky                                        0.001 ms  (avg 0.001)
+[   12.525] [INFO ] [profile ] [main]       Scene Transparent                          0.227 ms  (avg 0.228)
+[   12.525] [INFO ] [profile ] [main]     Tonemap                                      0.029 ms  (avg 0.029)
+[   12.525] [INFO ] [profile ] [main]     FXAA                                         0.069 ms  (avg 0.069)
+[   12.525] [INFO ] [profile ] [main]     Debug Draw                                   0.016 ms  (avg 0.016)
+[   12.525] [INFO ] [profile ] [main]     Developer UI                                 0.012 ms  (avg 0.012)
+[   12.525] [INFO ] [profile ] [main]   pipeline statistics [Shadows]: 35874840 IA vertices, 11958280 IA primitives, 13523489 VS invocations, 10627666 clipped primitives, 0 FS invocations
+[   12.525] [INFO ] [profile ] [main]   pipeline statistics [Scene]: 9208425 IA vertices, 3069475 IA primitives, 3434387 VS invocations, 2607157 clipped primitives, 4972229 FS invocations
+[   12.525] [INFO ] [app     ] [main] GPU memory: 880 MiB used of 7325 MiB budget, 720 MiB allocated by the renderer
+[   12.525] [INFO ] [app     ] [main] Vulkan validation: 0 errors, 0 warnings
+[   12.640] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 0 errors logged)

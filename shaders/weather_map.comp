@@ -1,34 +1,36 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Weather maps: a 160 km window of cloud space around the camera (centre snapped to texels, so
-// the field does not swim as the camera moves). Two RGBA16F maps:
-//   map 1  R presence: how strongly a cloud exists here (coverage applied)
-//          G cloud top, as a fraction of the cloud layer (from the layer base)
-//          B anvil: spreading of the tallest towers under the layer top
-//          A per-cell random value (decorrelates the 3D noise between neighbouring clouds)
-//   map 2  R cloud base, as a fraction of the cloud layer
-//          G local cloud type: 0 stratus, ~0.3 stratocumulus, ~0.5 cumulus, 1 cumulonimbus
-//          B density multiplier, A erosion multiplier
+// Weather maps, one slice per cloud layer (rebuilt 2026-12-02): a 160 km window of the layer's cloud space
+// around the camera (centre snapped to texels: the field does not swim). RGBA16F per slice:
+//   R presence: how strongly a cloud exists here (coverage applied)
+//   G column top, B column base: fractions of the layer's thickness
+//   A local cloud type: 0 stratus, ~0.3 stratocumulus / altocumulus, ~0.5 cumulus, 1 cumulonimbus
 //
-// Revised 2026-11-15 for variety (measured with weather_preview --cloud-stats): the first version
-// built every cloud from one cell field with one profile family, so a preset produced clouds of
-// one size and depth everywhere (partly cloudy: thickness 429 +- 97 m, bases within 76 m) and
-// the coverage parameter 0.52 covered only 7 % of the sky seen from the ground. Now:
-//   - regional fields (15-36 km) vary the coverage (clear gaps and denser areas), the cloud
-//     type around the preset's (stratocumulus patches among cumulus, towering cumulus among
-//     cumulonimbus), the cell size and the condensation level (cloud base)
-//   - cumulus come from two cell scales (small humilis, larger mediocris / congestus); their
-//     depth follows a skewed distribution - many shallow clouds, few tall ones
-//   - stratocumulus are closely packed cells of a shallow layer; stratus smooth thin sheets
-//   - everything is a function of the cloud-space position: fixed in the world, independent of
-//     the view.
+// Large-scale structure per family (everything a function of the cloud-space position, fixed in the air
+// mass, independent of the view):
+//   stratiform / banded  anisotropic fBm in the layer's band frame (elongated along the band axis by the
+//                        layer's stretch), domain-warped by a second fBm so bands bend, merge and break
+//                        instead of running straight: the broad, horizontally stretched decks of the
+//                        reference photographs. Stratocumulus / altocumulus add a cellular modulation
+//                        (rolls broken into elements) whose cells are stretched along the bands as well.
+//   cumulus / Cb         two cell scales of rounded convective cells grouped by clusters (towers of
+//                        individual heights, a skewed depth distribution), as calibrated 2026-11-15.
+//   cirrus (ice layers)  very strongly stretched, strongly warped streaks (fibratus / uncinus).
+// Regional fields (15-36 km) vary the coverage, the type and the condensation level, so a layer has clear
+// gaps, denser areas and patches of a neighbouring family.
 
 #include "weather_common.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D weatherMapOut;
-layout(set = 0, binding = 22, rgba16f) uniform writeonly image2D weatherMap2Out;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 13, rgba16f) uniform writeonly image2DArray weatherMapOut;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
 
 const float kExtent = 160000.0;
 
@@ -43,7 +45,7 @@ vec2 hash22(ivec2 p) { return vec2(hash12(p), hash12(p + ivec2(1913, 7177))); }
 float valueNoise(vec2 x) {
     ivec2 i = ivec2(floor(x));
     vec2 f = fract(x);
-    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0); // quintic: no grid-aligned creases
     float a = hash12(i), b = hash12(i + ivec2(1, 0)), c = hash12(i + ivec2(0, 1)), d = hash12(i + ivec2(1, 1));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
@@ -60,9 +62,8 @@ float fbm(vec2 x, int octaves) {
     return sum / norm;
 }
 
-// Convective cells: a smooth maximum over the 3 x 3 neighbouring cells, each a rounded core of its
-// own radius and strength (continuous everywhere - no seams where the nearest cell changes).
-// 'random' receives a blend of the cells' random values weighted towards the dominant cell.
+// Convective cells: a smooth maximum over the 3 x 3 neighbouring cells, each a rounded core of its own
+// radius and strength (continuous everywhere - no seams where the nearest cell changes).
 float convectiveCells(vec2 x, float radiusLo, float radiusHi, out float random) {
     ivec2 cell = ivec2(floor(x));
     vec2 f = fract(x);
@@ -84,140 +85,138 @@ float convectiveCells(vec2 x, float radiusLo, float radiusHi, out float random) 
 }
 
 void main() {
-    ivec2 size = imageSize(weatherMapOut);
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, size))) return;
-    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
-    vec2 q = weather.shadowMap.xy + (uv - 0.5) * kExtent; // cloud space, metres
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 size = imageSize(weatherMapOut);
+    // mode 1: regenerate only the slice push.face (round robin, WeatherRenderer); mode 0: all slices (z).
+    int layer = push.mode == 1u ? int(push.face) : gid.z;
+    if (gid.x >= size.x || gid.y >= size.y || layer >= cloudLayerCount()) return;
+    vec2 uv = (vec2(gid.xy) + 0.5) / vec2(size.xy);
+    vec2 q = weather.cloudLayers[layer].mapInfo.xy + (uv - 0.5) * kExtent; // this layer's cloud space, metres
 
-    float coverage = weather.cloudLayer.z;
-    float type = weather.cloudShape.x;
-    float convection = weather.cloudShape.y;
-    float scale = max(weather.cloudMotion.w, 0.2);
-    float evolution = weather.cloudMotion.z;
-    float thickness = max(weather.cloudLayer.y - weather.cloudLayer.x, 100.0); // metres
-    float cb = smoothstep(0.6, 1.0, type);
+    vec4 alt = weather.cloudLayers[layer].altitude;
+    vec4 shape = weather.cloudLayers[layer].shape;
+    vec4 motion = weather.cloudLayers[layer].motion;
+    vec4 form = weather.cloudLayers[layer].form;
+    bool ice = weather.cloudLayers[layer].mapInfo.z > 0.5;
+    float coverage = alt.z;
+    float type = shape.x;
+    float convection = shape.y;
+    float scale = max(motion.w, 0.2);
+    float evolution = motion.z;
+    float thickness = max(alt.y - alt.x, 100.0);
+    float stretch = max(form.z, 1.0);
+    vec2 axis = form.xy;
+    vec2 bf = vec2(dot(q, axis), dot(q, vec2(-axis.y, axis.x))); // (along, across) the bands
+    // Each layer gets its own noise domain.
+    vec2 seed = vec2(37.3, -11.9) * float(layer + 1);
 
     // --- regional fields --------------------------------------------------------------------
-    float regCover = fbm(q / (36000.0 * scale) + vec2(evolution * 0.004, 7.7), 3);
-    float regType = fbm(q / (24000.0 * scale) + vec2(51.3, -evolution * 0.003), 3);
-    float regSize = fbm(q / (15000.0 * scale) + vec2(-9.1, 3.3), 3);
-    float regBase = fbm(q / (20000.0 * scale) + vec2(2.9, 61.0), 2);
-    // Coverage varies most around half cover (no clouds stay none, overcast stays closed).
+    float regCover = fbm(q / (36000.0 * scale) + vec2(evolution * 0.004, 7.7) + seed, 3);
+    float regType = fbm(q / (24000.0 * scale) + vec2(51.3, -evolution * 0.003) + seed, 3);
+    float regSize = fbm(q / (15000.0 * scale) + vec2(-9.1, 3.3) + seed, 3);
+    float regBase = fbm(q / (20000.0 * scale) + vec2(2.9, 61.0) + seed, 2);
     float localCover = clamp(coverage + (regCover - 0.5) * 2.4 * min(coverage, 1.0 - coverage), 0.0, 1.0);
-    float localType = clamp(type + (regType - 0.5) * 1.4, 0.0, 1.0);
-    float wSt = 1.0 - smoothstep(0.1, 0.28, localType);   // stratus
-    float wCu = smoothstep(0.38, 0.55, localType);        // cumulus .. cumulonimbus
-    float wSc = max(1.0 - wSt - wCu, 0.0);                // stratocumulus
-    float cbLocal = smoothstep(0.65, 1.0, localType);
+    float localType = ice ? 0.0 : clamp(type + (regType - 0.5) * 1.0, 0.0, 1.0);
+    float wSt = 1.0 - smoothstep(0.08, 0.24, localType);
+    float wCu = smoothstep(0.40, 0.58, localType);
+    float wSc = max(1.0 - wSt - wCu, 0.0);
+    float cbLocal = smoothstep(0.7, 1.0, localType);
+
+    // --- banded (stratiform) field: anisotropic, domain-warped --------------------------------
+    // Band spacing ~2.2 km x scale across the axis, elongated 'stretch' times along it.
+    float across = 2200.0 * scale * (ice ? 0.7 : 1.0);
+    float along = across * stretch * (ice ? 3.0 : 1.5);
+    vec2 bandCoord = vec2(bf.x / along, bf.y / across);
+    vec2 warp = vec2(fbm(bandCoord * 0.35 + vec2(evolution * 0.02, 3.1) + seed, 4), fbm(bandCoord * 0.35 + vec2(-7.7, evolution * 0.015) + seed, 4)) - 0.5;
+    bandCoord += warp * (ice ? 2.4 : 1.6);
+    float bands = fbm(bandCoord + vec2(evolution * 0.03, 0.0) + seed, 5);
+    float stN = 0.05 + 0.9 * (bands - 0.26) / 0.455;
+
+    // Stratocumulus / altocumulus: cells (elements of the rolls), stretched along the bands too.
+    float cellAcross = 1300.0 * scale * mix(0.75, 1.3, regSize);
+    vec2 cellCoord = vec2(bf.x / (cellAcross * mix(1.0, stretch, 0.6)), bf.y / cellAcross) + warp * 0.9;
+    float randomSc;
+    float scCells = convectiveCells(cellCoord + seed, 0.55, 0.95, randomSc);
+    float scField = 0.55 * stN + 0.45 * (0.05 + 0.9 * (scCells - 0.25) / 0.7);
 
     // --- cumulus: two cell scales -----------------------------------------------------------
     float cellSize = 3000.0 * scale * mix(0.75, 1.5, regSize);
-    vec2 warp = vec2(fbm(q / (cellSize * 3.0) + evolution * 0.05, 3), fbm(q / (cellSize * 3.0) + 31.7 - evolution * 0.04, 3)) - 0.5;
+    vec2 cuWarp = vec2(fbm(q / (cellSize * 3.0) + evolution * 0.05 + seed, 3), fbm(q / (cellSize * 3.0) + 31.7 - evolution * 0.04 + seed, 3)) - 0.5;
     float randomLarge, randomSmall;
-    float large = convectiveCells(q / cellSize + warp * 1.2, 0.3, 0.95, randomLarge);
-    float small = convectiveCells(q / (cellSize * 0.4) + warp * 0.8 + vec2(17.3, -4.1), 0.3, 0.9, randomSmall);
-    float smallShare = 1.0 - smoothstep(0.3, 0.7, regSize); // regions of many small cumuli
-    small *= mix(0.5, 0.95, smallShare) * (1.0 - 0.6 * cbLocal); // fewer small cumuli among cumulonimbus
+    float large = convectiveCells(q / cellSize + cuWarp * 1.2 + seed, 0.3, 0.95, randomLarge);
+    float small = convectiveCells(q / (cellSize * 0.4) + cuWarp * 0.8 + vec2(17.3, -4.1) + seed, 0.3, 0.9, randomSmall);
+    float smallShare = 1.0 - smoothstep(0.3, 0.7, regSize);
+    small *= mix(0.5, 0.95, smallShare) * (1.0 - 0.6 * cbLocal);
     float cellField = max(large, small);
-    // The per-cell random offsets the 3D shape noise (clouds.glsl): it must only change between
-    // clouds. Small cells overlap the interiors of large ones, so only the large cells' value is
-    // used (a blend with the small cells' value sheared the noise into sharp rims and holes).
-    float cellRandom = randomLarge;
-    float detail = fbm(q / (cellSize * 0.45) + vec2(evolution * 0.13, -evolution * 0.07), 4);
-    // Clusters: large organised regions where convection is strong (a squall line, a wall of
-    // towers). They raise the towers much more than they fill the gaps between them.
-    float cluster = fbm(q / (cellSize * 9.0) + vec2(-evolution * 0.01, 4.3), 3);
-    float clusterBoost = (smoothstep(0.35, 0.75, cluster) - 0.35) * cb * 0.9;
+    float detail = fbm(q / (cellSize * 0.45) + vec2(evolution * 0.13, -evolution * 0.07) + seed, 4);
+    float cluster = fbm(q / (cellSize * 9.0) + vec2(-evolution * 0.01, 4.3) + seed, 3);
+    float clusterBoost = (smoothstep(0.35, 0.75, cluster) - 0.35) * cbLocal * 0.9;
     float convective = cellField * 0.75 + (detail - 0.5) * 0.3 + clusterBoost * 0.5 + 0.1;
-
-    // --- stratocumulus: closely packed shallow cells ------------------------------------------
-    float randomSc;
-    float scCells = convectiveCells(q / (1500.0 * scale) + warp * 0.6 + vec2(5.1, 9.4), 0.55, 0.95, randomSc);
-    float scField = scCells * 0.7 + (fbm(q / (5000.0 * scale) + 2.2, 3) - 0.5) * 0.4 + 0.2;
-    // --- stratus: broad smooth fields -------------------------------------------------------
-    float stratiform = fbm(q / (cellSize * 2.4) + vec2(evolution * 0.02, 0.0), 5);
-
-    // Each family's field normalised to an approximately uniform distribution over 0..1 (its 5 % /
-    // 95 % quantiles, measured with weather_preview, map to 0.05 / 0.95): a threshold of
-    // 1 - cover then selects a share 'cover' of the area. The first version thresholded the raw
-    // fields at 1 - coverage, which selected ~18 % of the area at coverage 0.52.
-    float stN = 0.05 + 0.9 * (stratiform - 0.26) / 0.455;
-    float scN = 0.05 + 0.9 * (scField - 0.17) / 0.564;
     float cuN = 0.05 + 0.9 * (convective - 0.13) / 0.55;
-    float field = wSt * stN + wSc * scN + wCu * cuN;
-    // The shape noise then fills only part of each present column (fill factors in clouds.glsl:
-    // stratus ~93 %, stratocumulus ~84 %, cumulus ~62 % of the columns): the presence area is
-    // enlarged accordingly so that the sky cover seen from the ground follows the coverage
-    // parameter (calibrated with weather_preview --cloud-stats). Tall convective clouds cover more
-    // sky with their sides than their footprint, so their gain is lower.
-    float gain = wSt * 1.05 + wSc * 1.5 + wCu * mix(2.0, 0.72, smoothstep(0.35, 0.95, convection));
+
+    float field = ice ? stN : wSt * stN + wSc * scField + wCu * cuN;
+    // The shape noise fills only part of each present column (clouds.glsl fill factors): the presence
+    // area is enlarged so that the sky cover seen from the ground follows the coverage parameter.
+    float gain = ice ? 1.3 : wSt * 1.05 + wSc * 1.35 + wCu * mix(2.0, 0.72, smoothstep(0.35, 0.95, convection));
     float c = min(localCover * gain, 1.0);
-    // A wide transition: a sharp presence edge is extruded into vertical cloud walls.
-    float presence = smoothstep(1.0 - c - 0.18, 1.0 - c + 0.18, field) * smoothstep(0.0, 0.03, coverage);
+    // A wide transition: soft, naturally irregular boundaries (a sharp presence edge is extruded into walls).
+    float presence = smoothstep(1.0 - c - 0.2, 1.0 - c + 0.2, field) * smoothstep(0.0, 0.03, coverage);
     presence = coverage >= 0.999 ? max(presence, 0.85) : presence;
-    // Optional clear air around the observer (composition control, weather.shadowMap.w metres) and,
-    // since 2026-11-23, in the half of the sky towards the sun (smooth edge 0.6 x radius wide): the
-    // situation of the golden-hour reference photographs - a wall of towers on the side away from
-    // the low sun, seen from clear air with an open line to the sun. With the statistical far field
-    // of the sun's beam (cloud_layer.comp measures it on the sun side) a low sun is otherwise
-    // blocked by the towers between it and the scene, as it physically would be in a homogeneous
-    // field, and the towers' faces would stay dark.
-    if (weather.shadowMap.w > 0.0) {
-        vec2 observer = weather.cameraPosition.xz / weather.cameraPosition.w - weather.cloudMotion.xy;
+    // Deck edge (large-scale distribution, water layers): a cloud shield that ends weather.atmosphereParams.z
+    // metres from the observer towards the key light's azimuth - the trailing edge of a front / the edge of a
+    // stratocumulus sheet, beyond which the twilight sky stays open and a low sun shines under the deck.
+    if (!ice && weather.atmosphereParams.z > 0.0) {
+        vec2 lightAz = celestialDirection(keyLight()).xz;
+        if (length(lightAz) > 0.05) {
+            vec2 observer = weather.cameraPosition.xz / weather.cameraPosition.w - motion.xy;
+            float along = dot(q - observer, normalize(lightAz));
+            float D = weather.atmosphereParams.z;
+            // An irregular edge (+-25 %), not a straight line.
+            float wobble = (fbm(q / 9000.0 + seed + 4.4, 3) - 0.5) * 0.5 * D;
+            presence *= 1.0 - smoothstep(D + wobble, 1.35 * D + wobble, along);
+        }
+    }
+    // Optional clear air around the observer (composition control, lowest layer only) and towards the sun.
+    if (weather.shadowMap.w > 0.0 && layer == 0) {
+        vec2 observer = weather.cameraPosition.xz / weather.cameraPosition.w - motion.xy;
         vec2 rel = q - observer;
         float r = length(rel);
         vec2 sunAz = weather.sunDirection.xz;
         float sunLen = length(sunAz);
         if (sunLen > 0.05) {
             sunAz /= sunLen;
-            float along = dot(rel, sunAz);
-            r = min(r, weather.shadowMap.w * 0.6 + max(-along, 0.0));
+            r = min(r, weather.shadowMap.w * 0.6 + max(-dot(rel, sunAz), 0.0));
         }
         presence *= smoothstep(weather.shadowMap.w * 0.6, weather.shadowMap.w * 1.2, r);
     }
 
-    // --- cloud bases (fractions of the layer): the condensation level varies regionally -------
-    float cuBase = clamp((regBase - 0.35) * 600.0 + (cellRandom - 0.5) * 80.0, 0.0, 250.0);
-    float scBase = clamp((regBase - 0.35) * 500.0, 0.0, 200.0);
-    float stBase = clamp((regBase - 0.35) * 250.0, 0.0, 100.0);
-    float base = (wSt * stBase + wSc * scBase + wCu * cuBase) / thickness;
-
-    // --- cloud tops -------------------------------------------------------------------------
-    // Cumulus depth: a skewed distribution (most cells shallow, a few towering), small cells
-    // shallower; clusters push cumulonimbus to the layer top.
-    // Each cell scale grows its own tower; a column belongs to the taller one (a maximum of two
-    // continuous fields: no step where the dominant cell changes).
-    float growth = convection * mix(1.6, 0.8, convection);
-    float towerLarge = large * presence * growth * mix(0.3, 1.2, pow(randomLarge, 1.6));
-    float towerSmall = small * presence * 0.45 * growth * mix(0.3, 1.2, pow(randomSmall, 1.6));
-    // The minimum depth follows the cell field (150 m at a cloud's edge to 500 m at its core): a
-    // constant minimum (0.2 of the layer before - 2 km for a cumulonimbus layer) stood every
-    // cloud on vertical walls of that height, which the shape noise could not carve.
-    float minimumDepth = (150.0 + 350.0 * cellField * presence) / thickness;
-    float cuTop = cuBase / thickness + minimumDepth + max(towerLarge, towerSmall) + max(clusterBoost, 0.0) * convection * 1.4 * cbLocal +
-                  (detail - 0.5) * 0.1 * presence;
-    float scTop = (scBase + 300.0 + 450.0 * randomSc * scCells) / thickness;
-    float stTop = (stBase + 200.0 + 300.0 * stratiform) / thickness;
-    // Deep decks (added 2026-11-23): where the cover closes, a stratiform cloud is no longer a
-    // shallow sheet but a precipitating deck through the whole layer (nimbostratus / thick
-    // altostratus: 2-5 km deep, optical depth ~30-100), and convective towers are embedded in a deck
-    // filling the lower half of the layer. Before, a heavy-rain preset (coverage 1, layer 0.6-5 km)
-    // produced a ~0.7 km stratocumulus sheet of mean optical depth ~8 that let ~half the daylight
-    // through. Partly cloudy skies (cover well below 0.9) are unchanged.
-    float deck = smoothstep(0.85, 1.0, localCover) * smoothstep(0.75, 1.0, coverage);
-    stTop = mix(stTop, 1.0, deck);
-    scTop = mix(scTop, 1.0, deck);
-    cuTop = max(cuTop, mix(cuTop, 0.5, deck));
-    float towerTop = clamp(wSt * stTop + wSc * scTop + wCu * cuTop, base + 0.03, 1.0);
-    // Anvils: towers that reach the top spread out (broad footprint from the smooth fields).
-    float anvil = smoothstep(0.8, 0.98, towerTop) * smoothstep(0.1, 0.5, presence + max(clusterBoost, 0.0)) * cb;
-
-    // --- density and erosion ----------------------------------------------------------------
-    // Stratus keeps the density of the first version (the overcast look must not change).
-    float density = wSt * 1.0 + wSc * 0.9 + wCu * (mix(0.88, 1.12, cellRandom) + 0.1 * cbLocal);
-    float erosion = wSt * 0.5 + wSc * 0.8 + wCu * 1.0;
-
-    imageStore(weatherMapOut, pixel, vec4(presence, towerTop, anvil, cellRandom));
-    imageStore(weatherMap2Out, pixel, vec4(clamp(base, 0.0, 0.95), localType, density, erosion));
+    // --- column base and top (fractions of the layer) -------------------------------------------
+    float strength = wSaturate((field - (1.0 - c)) / 0.45); // how far inside the cloud area
+    float base, top;
+    if (ice) {
+        base = 0.1 + 0.25 * regBase;
+        top = base + 0.35 + 0.4 * strength;
+    } else {
+        float stBase = clamp((regBase - 0.35) * 250.0, 0.0, 100.0) / thickness;
+        float scBase = clamp((regBase - 0.35) * 500.0, 0.0, 200.0) / thickness;
+        float cuBase = clamp((regBase - 0.35) * 600.0 + (randomLarge - 0.5) * 80.0, 0.0, 250.0) / thickness;
+        base = wSt * stBase + wSc * scBase + wCu * cuBase;
+        // Decks are thicker in their cores (dark interiors) and thin out towards their edges.
+        float stTop = stBase + 0.35 + 0.45 * strength;
+        float scTop = scBase + 0.3 + 0.6 * strength * mix(0.7, 1.0, randomSc);
+        float growth = convection * mix(1.6, 0.8, convection);
+        float towerLarge = large * presence * growth * mix(0.3, 1.2, pow(randomLarge, 1.6));
+        float towerSmall = small * presence * 0.45 * growth * mix(0.3, 1.2, pow(randomSmall, 1.6));
+        float minimumDepth = (150.0 + 350.0 * cellField * presence) / thickness;
+        float cuTop = cuBase + minimumDepth + max(towerLarge, towerSmall) + max(clusterBoost, 0.0) * convection * 1.4 * cbLocal +
+                      (detail - 0.5) * 0.1 * presence;
+        // Deep decks where the cover closes (nimbostratus / thick altostratus through the whole layer).
+        float deck = smoothstep(0.85, 1.0, localCover) * smoothstep(0.75, 1.0, coverage);
+        stTop = mix(stTop, 1.0, deck);
+        scTop = mix(scTop, 1.0, deck);
+        cuTop = max(cuTop, mix(cuTop, 0.5, deck));
+        top = wSt * stTop + wSc * scTop + wCu * cuTop;
+    }
+    top = clamp(top, base + 0.04, 1.0);
+    imageStore(weatherMapOut, ivec3(gid.xy, layer), vec4(presence, top, clamp(base, 0.0, 0.95), localType));
 }

@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+// Full-resolution distance from the camera to the visible surface, the guide of the other volumetric
+// passes. From the rasterizer's depth (default), the distances the path tracer keeps for the weather
+// (WEATHER), or one unjittered ray per pixel (RAY_TRACING: path tracing without weather).
+#ifdef RAY_TRACING
+#extension GL_EXT_ray_query : require
+#include "common.glsl"
+#include "volumetric_rays.glsl"
+#endif
+#include "volumetric_common.glsl"
+#ifdef WEATHER
+layout(set = 4, binding = 20, r32f) uniform readonly image2D weatherDistanceImage;
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 3, binding = 1, r32f) uniform writeonly image2D guideImage;
+layout(set = 3, binding = 2) uniform sampler2D rasterDepth;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(vol.resolution.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    float t = -1.0;
+#if defined(RAY_TRACING)
+    t = volSurfaceDistance(vol.cameraPosition.xyz, volViewDirection((vec2(pixel) + 0.5) / vol.resolution.xy), kSkyDistance);
+#elif defined(WEATHER)
+    t = imageLoad(weatherDistanceImage, pixel).r;
+#else
+    float depth = texelFetch(rasterDepth, pixel, 0).r;
+    if (depth < 1.0) {
+        vec4 world = vol.invViewProj * vec4((vec2(pixel) + 0.5) / vol.resolution.xy * 2.0 - 1.0, depth, 1.0);
+        t = length(world.xyz / world.w - vol.cameraPosition.xyz);
+    }
+#endif
+    imageStore(guideImage, pixel, vec4(t < 0.0 ? kSkyDistance : min(t, kSkyDistance)));
+}

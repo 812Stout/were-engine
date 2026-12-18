@@ -12,6 +12,7 @@
 #include "common.glsl"
 #include "surface.glsl"
 #include "pbr_brdf.glsl"
+#include "gbuffer_common.glsl"
 
 // Weather variant (mesh_pbr*_wx.frag, the weather set bound as set 3): the same sun the path tracer
 // uses (sunlight after the air, frame.sunColor) times its cloud transmittance at this point (cloud
@@ -26,23 +27,6 @@
 
 vec3 weatherPlanetPoint(vec3 position) {
     return planetCamera() + (position - weather.cameraPosition.xyz) / weather.cameraPosition.w;
-}
-
-// Sky visibility for the rasterizer, which has no sky occlusion: the share of five points around
-// the surface (centre and 1.5 m away, lifted 10 cm off it along the normal) that lie under the open
-// sky according to the hydrology grid's top surfaces, with a floor of 0.25 for light reaching
-// covered places through openings. A coarse approximation (the path tracer traces the real
-// occlusion); without it the full sky dome lit the inside of arcades blue.
-float weatherSkyVisibility(vec3 p, vec3 n) {
-    if (!hydroValid()) return 1.0;
-    float ws = weather.cameraPosition.w;
-    vec3 base = p + n * (0.1 * ws);
-    float open = hydroOpenSky(base) ? 1.0 : 0.0;
-    open += hydroOpenSky(base + vec3(1.5, 0.0, 0.0) * ws) ? 1.0 : 0.0;
-    open += hydroOpenSky(base - vec3(1.5, 0.0, 0.0) * ws) ? 1.0 : 0.0;
-    open += hydroOpenSky(base + vec3(0.0, 0.0, 1.5) * ws) ? 1.0 : 0.0;
-    open += hydroOpenSky(base - vec3(0.0, 0.0, 1.5) * ws) ? 1.0 : 0.0;
-    return mix(0.25, 1.0, open / 5.0);
 }
 
 vec3 weatherEnvironmentLight(Surface s, vec3 F0) {
@@ -60,6 +44,19 @@ vec3 weatherEnvironmentLight(Surface s, vec3 F0) {
 #endif
 
 layout(location = 0) out vec4 outColor;
+// Raster G-buffer (raster_gbuffer.h). Only the opaque PBR pipelines enable writes to these; the
+// blend pipelines share this shader with write mask 0.
+layout(location = 1) out vec4 outGNormal;   // oct normal (rg), perceptual roughness (b), material AO (a)
+layout(location = 2) out vec4 outGMaterial; // linear base colour (rgb), metallic (a)
+layout(location = 3) out vec2 outMotion;    // UV offset to the previous frame's position
+
+void writeGBuffer(Surface s) {
+    outGNormal = vec4(encodeOctahedral(s.normal), s.roughness, s.occlusion);
+    outGMaterial = vec4(clamp(s.baseColor, 0.0, 1.0), s.metallic);
+    // Static geometry: the same world point under last frame's camera. (Moving geometry and wind
+    // will add their previous-frame displacement here.)
+    outMotion = motionFromClip(frame.viewProj * vec4(s.position, 1.0), frame.prevViewProj * vec4(s.position, 1.0));
+}
 
 // Reflected radiance from one light (sun or point light) arriving along L with radiance
 // 'radiance' (already attenuated and shadowed).
@@ -110,6 +107,7 @@ void main() {
 
     vec3 debugColor;
     if (debugViewColor(s, visibility, cascade, debugColor)) {
+        writeGBuffer(s);
         outColor = vec4(debugColor, s.alpha);
         return;
     }
@@ -120,14 +118,20 @@ void main() {
     applyWeatherSurface(s.position, s.geometryNormal, s.normal, s.baseColor, s.roughness, s.metallic);
     visibility *= cloudKeyVisibility(weatherPlanetPoint(s.position));
 #endif
+    // Post-weather material (wet surfaces darker and smoother), so screen-space reflections see puddles.
+    writeGBuffer(s);
 
     vec3 F0 = mix(vec3(0.04), s.baseColor, s.metallic);
 
+    vec3 color = vec3(0.0);
+    bool deferAmbient = (frame.flags & FRAME_FLAG_DEFERRED_AMBIENT) != 0u && (pc.cascadeIndex & SCENE_DRAW_DEFER_AMBIENT) != 0u;
+    if (!deferAmbient) {
 #ifdef WEATHER
-    vec3 color = weatherEnvironmentLight(s, F0);
+        color = weatherEnvironmentLight(s, F0);
 #else
-    vec3 color = environmentLight(s, F0);
+        color = environmentLight(s, F0);
 #endif
+    }
     vec3 direct = directLight(s, normalize(frame.sunDirection.xyz), frame.sunColor.rgb * (visibility * s.parallaxShadow), F0);
     // The second celestial light (the weaker of Sun and Moon), unshadowed by the scene; through the
     // clouds with its regional transmittance.

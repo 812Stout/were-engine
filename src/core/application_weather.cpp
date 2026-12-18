@@ -99,6 +99,18 @@ void Application::initWeather() {
             }
         if (!found) LOG_WARN("weather", "Unknown weather diagnostic view '{}'", m_options.weatherDebug);
     }
+    if (!m_options.skyQuality.empty()) {
+        bool found = false;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(gfx::SkyQuality::Count); ++i)
+            if (m_options.skyQuality == gfx::skyQualityName(static_cast<gfx::SkyQuality>(i))) {
+                gfx::applySkyQuality(m_settings.weather, static_cast<gfx::SkyQuality>(i));
+                found = true;
+            }
+        if (!found) LOG_WARN("weather", "Unknown sky quality '{}' (low, medium, high, ultra, reference)", m_options.skyQuality);
+        else LOG_INFO("weather", "Sky quality '{}': {} view steps, {} light steps, sky view 1/{} resolution, quarter rate {}", m_options.skyQuality,
+                      m_settings.weather.viewSteps, m_settings.weather.lightSteps, m_settings.weather.skyResolutionDivisor,
+                      m_settings.weather.quarterRate);
+    }
     if (m_options.weatherFreeze) {
         m_weatherFrozen = true;
         m_weather.setDeterministic(1);
@@ -393,6 +405,40 @@ void Application::uiWeather() {
     changed |= ImGui::SliderFloat("Anvil", &p.anvil, 0.0f, 1.0f);
     changed |= ImGui::SliderFloat("Cell size", &p.cloudScale, 0.3f, 3.0f);
     changed |= ImGui::SliderFloat("Cirrus", &p.cirrus, 0.0f, 1.0f);
+    // Cloud layers and their form (atmosphere overhaul 2026-12-02).
+    changed |= ImGui::SliderFloat("Band stretch", &p.cloudStretch, 1.0f, 8.0f, "%.1f x");
+    weatherHelp("Elongation of the primary layer's clouds along the band axis: rolls, bands and streets of stratocumulus / altocumulus.");
+    changed |= ImGui::SliderFloat("Band direction", &p.cloudBandDirection, 0.0f, 360.0f, "%.0f deg");
+    changed |= ImGui::SliderFloat("Base undulation", &p.cloudUndulation, 0.0f, 500.0f, "%.0f m");
+    weatherHelp("Depth of the rolls of the base: their sun-facing slopes catch a grazing twilight sun (lit undersides).");
+    changed |= ImGui::SliderFloat("Deck edge", &p.deckEdge, 0.0f, 120.0f, p.deckEdge > 0.0f ? "%.0f km" : "none");
+    weatherHelp("The water-cloud layers end this far towards the sun's azimuth (edge of the sheet): the twilight sky stays open there and a low sun shines under the deck.");
+    if (ImGui::TreeNode("Mid-level layer (altocumulus / altostratus)")) {
+        changed |= ImGui::SliderFloat("Mid coverage", &p.midCoverage, 0.0f, 1.0f);
+        changed |= ImGui::SliderFloat("Mid base", &p.midBase, 2000.0f, 7000.0f, "%.0f m");
+        changed |= ImGui::SliderFloat("Mid top", &p.midTop, 2200.0f, 8000.0f, "%.0f m");
+        changed |= ImGui::SliderFloat("Mid type", &p.midType, 0.0f, 0.6f, p.midType < 0.2f ? "%.2f altostratus" : "%.2f altocumulus");
+        changed |= ImGui::SliderFloat("Mid density", &p.midDensity, 0.1f, 2.0f);
+        changed |= ImGui::SliderFloat("Mid stretch", &p.midStretch, 1.0f, 8.0f, "%.1f x");
+        changed |= ImGui::SliderFloat("Mid undulation", &p.midUndulation, 0.0f, 400.0f, "%.0f m");
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNode("Cirrus layer and winds aloft")) {
+        changed |= ImGui::SliderFloat("Cirrus base", &p.cirrusBase, 6000.0f, 12000.0f, "%.0f m");
+        changed |= ImGui::SliderFloat("Cirrus thickness", &p.cirrusThickness, 200.0f, 3000.0f, "%.0f m");
+        changed |= ImGui::SliderFloat("Cirrus stretch", &p.cirrusStretch, 1.0f, 12.0f, "%.1f x");
+        changed |= ImGui::SliderFloat("Wind aloft (5 km)", &p.windAloftSpeed, 0.0f, 50.0f, "%.1f m/s");
+        changed |= ImGui::SliderFloat("Wind aloft direction", &p.windAloftDirection, 0.0f, 360.0f, "%.0f deg");
+        weatherHelp("Every layer drifts with the wind at its own altitude; the difference across a layer tilts its columns (shear).");
+        ImGui::TreePop();
+    }
+    {
+        int q = static_cast<int>(options.skyQuality);
+        const char* names[] = {"low", "medium", "high", "ultra", "reference"};
+        if (ImGui::Combo("Sky quality preset", &q, names, 5)) gfx::applySkyQuality(options, static_cast<gfx::SkyQuality>(q));
+        weatherHelp("Sets the march budgets, the sky view resolution (1/4, 1/2, full) and quarter-rate marching. 'reference' integrates "
+                    "everything explicitly at full resolution (no sky-view LUT) for comparisons with a static camera - ~7 fps at 1080p.");
+    }
     int steps = static_cast<int>(options.viewSteps), light = static_cast<int>(options.lightSteps), cube = static_cast<int>(options.cubeSteps);
     if (ImGui::SliderInt("Scattering quality (view steps)", &steps, 16, 192)) options.viewSteps = static_cast<uint32_t>(steps);
     if (ImGui::SliderInt("Light steps", &light, 2, 8)) options.lightSteps = static_cast<uint32_t>(light);

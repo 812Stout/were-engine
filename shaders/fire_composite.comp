@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// Fire and smoke over the HDR image: background refracted by the hot air x transmittance + fire.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "fire_common.glsl"
+#include "fire_screen.glsl"
+layout(set = FIRE_SET, binding = 27) uniform sampler2D filteredColor;
+layout(set = FIRE_SET, binding = 28) uniform sampler2D filteredInfo;
+layout(set = FIRE_SET, binding = 29, rgba16f) uniform image2D hdrImage;
+layout(set = FIRE_SET, binding = 30) uniform sampler2D hdrCopy;
+
+ivec2 marchLo() { return ivec2(fire.rect.xy); }
+ivec2 marchHi() { return ivec2(fire.rect.zw) - 1; }
+bool inRect(ivec2 q) { return all(greaterThanEqual(q, marchLo())) && all(lessThanEqual(q, marchHi())); }
+
+void main() {
+    int divisor = int(fire.control.w);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + marchLo() * divisor;
+    if (any(greaterThanEqual(pixel, min(ivec2(fire.rect.zw) * divisor, ivec2(fire.resolution.xy))))) return;
+    float scene = fireSceneDistance(pixel);
+    vec4 color;
+    vec4 info;
+    if (divisor == 1) {
+        color = texelFetch(filteredColor, pixel, 0);
+        info = texelFetch(filteredInfo, pixel, 0);
+    } else {
+        // Joint bilateral upsampling: the four nearest half-resolution results, preferring those
+        // that saw the same surface behind the fire.
+        vec2 at = (vec2(pixel) + 0.5) / float(divisor) - 0.5;
+        ivec2 base = ivec2(floor(at));
+        vec2 f = fract(at);
+        color = vec4(0.0);
+        info = vec4(0.0);
+        float weights = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            ivec2 o = ivec2(i & 1, i >> 1);
+            ivec2 q = clamp(base + o, marchLo(), marchHi());
+            vec4 c = texelFetch(filteredColor, q, 0), n = texelFetch(filteredInfo, q, 0);
+            vec2 b = mix(1.0 - f, f, vec2(o));
+            float w = b.x * b.y * exp(-abs(n.z - scene) / (0.04 * min(scene, n.z) + 1e-3)) + 1e-5;
+            color += w * c;
+            info += w * n;
+            weights += w;
+        }
+        color /= weights;
+        info /= weights;
+    }
+
+    vec2 uv = (vec2(pixel) + 0.5) / fire.resolution.xy;
+    vec3 background = texelFetch(hdrCopy, pixel, 0).rgb;
+    if ((fire.counts.y & FIRE_FLAG_DISTORTION) != 0u && info.y > 0.0 && scene > info.y) {
+        // A ray through air whose optical path varies across the screen bends by the gradient of
+        // that path: angle = d(path) / dx. Seen from the camera it is foreshortened by the share of
+        // the distance that lies behind the fire.
+        ivec2 at = pixel / divisor;
+        ivec2 d = ivec2(2, 0);
+        if (inRect(at + d.xy) && inRect(at - d.xy) && inRect(at + d.yx) && inRect(at - d.yx)) {
+            vec2 gradient = vec2(texelFetch(filteredInfo, at + d.xy, 0).x - texelFetch(filteredInfo, at - d.xy, 0).x,
+                                 texelFetch(filteredInfo, at + d.yx, 0).x - texelFetch(filteredInfo, at - d.yx, 0).x) * 1e-4;
+            float pixelAngle = fire.cameraPosition.w;                       // one output pixel (rad)
+            float span = 4.0 * float(divisor) * pixelAngle * info.y;        // world distance of the difference
+            vec2 angle = gradient / max(span, 1e-6);                        // deflection (rad)
+            float lever = clamp((scene - info.y) / scene, 0.0, 1.0);
+            vec2 offset = clamp(angle * lever / pixelAngle, vec2(-24.0), vec2(24.0)); // output pixels
+            // Never drag a surface in front of the fire into the haze behind it.
+            if (!any(isnan(offset)) && fireSceneDistance(pixel + ivec2(round(offset))) > info.y)
+                background = textureLod(hdrCopy, uv + offset / fire.resolution.xy, 0.0).rgb;
+        }
+    }
+    vec3 result = background * color.a + color.rgb * fire.sky.w;
+    if (any(isnan(result)) || any(isinf(result))) result = background;
+    imageStore(hdrImage, pixel, vec4(min(result, vec3(65000.0)), imageLoad(hdrImage, pixel).a));
+}

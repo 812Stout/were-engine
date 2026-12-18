@@ -1,0 +1,5 @@
+DIAG preset partly_cloudy sun_elevation 3.18 deg | direct_sun_ground (after air) 4.338, x cloud beam T 0.0193 -> on horizontal 0.0046 | cloud_tau_vertical_mean 1.5 cloud_tau_slant_sun 3.9 cover 0.37 | regional_beam_T 0.0193 | diffuse_sky_E 0.3730 (clear-sky 0.5192) | ground_E 0.3776 | extinction_ground 0.022 /km (rain 0.000 snow 0.000) visibility 174.35 km | rain 0.0 mm/h | exposure +0.77 EV (meter 4.174)
+DIAG contrast | 0.25 km T 0.994 | 0.50 km T 0.989 | 1.00 km T 0.978 | 2.00 km T 0.957 | 5.00 km T 0.895 | 10.00 km T 0.803
+HDR sky luminance: mean 0.2084 p05 0.0680 p50 0.1430 p95 0.4808 (p95/p05 7.07)
+HDR ground luminance: mean 0.0187 p05 0.0180 p50 0.0181 p95 0.0184 (p95/p05 1.02)
+s3_partly_sunset.png: partly_cloudy 480x270, sun elevation 3.2 deg azimuth -93, view yaw 240 pitch 8, exposure +0.77 EV; textures 9.8 s, render 0.6 s

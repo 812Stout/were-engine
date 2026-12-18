@@ -1,0 +1,20 @@
+#version 460
+
+// Bloom, up: blends each level with the wider one below it. Every blend is an average, so the result
+// is the image convolved with one point spread function of unit energy: a sum of ever wider lobes,
+// like the light a real lens scatters.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D wider;
+layout(set = 0, binding = 1, rgba16f) uniform image2D level;
+layout(push_constant) uniform Push { float scatter; } pc;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = imageSize(level);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec2 t = 1.0 / vec2(textureSize(wider, 0));
+    vec3 w = vec3(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) w += textureLod(wider, uv + t * vec2(x, y), 0.0).rgb * float((2 - abs(x)) * (2 - abs(y)));
+    imageStore(level, pixel, vec4(mix(imageLoad(level, pixel).rgb, w / 16.0, pc.scatter), 1.0));
+}

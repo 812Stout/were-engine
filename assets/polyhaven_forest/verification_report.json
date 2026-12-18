@@ -1,0 +1,1240 @@
+{
+  "success": true,
+  "file_count": 865,
+  "bytes": 14946365061,
+  "unique_model_sets": 72,
+  "materials": 18,
+  "hdri_environments": 6,
+  "gltf": [
+    {
+      "asset": "fir_sapling",
+      "path": "01_Trees_and_Saplings/fir_sapling/gltf/fir_sapling_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 433021,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "fir_sapling_medium",
+      "path": "01_Trees_and_Saplings/fir_sapling_medium/gltf/fir_sapling_medium_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 1533513,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.19999998807907104
+          ],
+          "scale": [
+            0.800000011920929,
+            0.800000011920929
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.19999998807907104
+          ],
+          "scale": [
+            0.800000011920929,
+            0.800000011920929
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.19999998807907104
+          ],
+          "scale": [
+            0.800000011920929,
+            0.800000011920929
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "fir_tree_01",
+      "path": "01_Trees_and_Saplings/fir_tree_01/gltf/fir_tree_01_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 6982937,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "island_tree_01",
+      "path": "01_Trees_and_Saplings/island_tree_01/gltf/island_tree_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1599403,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "island_tree_02",
+      "path": "01_Trees_and_Saplings/island_tree_02/gltf/island_tree_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1072213,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "island_tree_03",
+      "path": "01_Trees_and_Saplings/island_tree_03/gltf/island_tree_03_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 2085320,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -2.4000000953674316
+          ],
+          "scale": [
+            15,
+            3.4000000953674316
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "jacaranda_tree",
+      "path": "01_Trees_and_Saplings/jacaranda_tree/gltf/jacaranda_tree_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 3863832,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "pine_sapling_medium",
+      "path": "01_Trees_and_Saplings/pine_sapling_medium/gltf/pine_sapling_medium_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 6038139,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "pine_sapling_small",
+      "path": "01_Trees_and_Saplings/pine_sapling_small/gltf/pine_sapling_small_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 398144,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "pine_tree_01",
+      "path": "01_Trees_and_Saplings/pine_tree_01/gltf/pine_tree_01_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 17182252,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.9000000655651093
+          ],
+          "scale": [
+            1.2000000476837158,
+            0.09999993443489075
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -0.3999999761581421
+          ],
+          "scale": [
+            1.399999976158142,
+            1.399999976158142
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "tree_small_02",
+      "path": "01_Trees_and_Saplings/tree_small_02/gltf/tree_small_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 2062487,
+      "required_extensions": [
+        "KHR_texture_transform"
+      ],
+      "texture_transforms": [
+        {
+          "offset": [
+            0,
+            0.40000009536743164
+          ],
+          "scale": [
+            3,
+            0.5999999046325684
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.40000009536743164
+          ],
+          "scale": [
+            3,
+            0.5999999046325684
+          ]
+        },
+        {
+          "offset": [
+            0,
+            0.40000009536743164
+          ],
+          "scale": [
+            3,
+            0.5999999046325684
+          ]
+        }
+      ],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "celandine_01",
+      "path": "02_Undergrowth/celandine_01/gltf/celandine_01_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 8966,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "dandelion_01",
+      "path": "02_Undergrowth/dandelion_01/gltf/dandelion_01_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 54764,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "fern_02",
+      "path": "02_Undergrowth/fern_02/gltf/fern_02_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 6232,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "flower_empodium",
+      "path": "02_Undergrowth/flower_empodium/gltf/flower_empodium_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 3053,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "flower_gazania",
+      "path": "02_Undergrowth/flower_gazania/gltf/flower_gazania_4k.gltf",
+      "meshes": 8,
+      "nodes": 8,
+      "triangles_all_meshes": 14340,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "flower_heliophila",
+      "path": "02_Undergrowth/flower_heliophila/gltf/flower_heliophila_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 101621,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "flower_stinkkruid",
+      "path": "02_Undergrowth/flower_stinkkruid/gltf/flower_stinkkruid_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 80716,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "flower_ursinia",
+      "path": "02_Undergrowth/flower_ursinia/gltf/flower_ursinia_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 24933,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "grass_bermuda_01",
+      "path": "02_Undergrowth/grass_bermuda_01/gltf/grass_bermuda_01_4k.gltf",
+      "meshes": 21,
+      "nodes": 21,
+      "triangles_all_meshes": 941,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "grass_medium_01",
+      "path": "02_Undergrowth/grass_medium_01/gltf/grass_medium_01_4k.gltf",
+      "meshes": 17,
+      "nodes": 17,
+      "triangles_all_meshes": 24730,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "grass_medium_02",
+      "path": "02_Undergrowth/grass_medium_02/gltf/grass_medium_02_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 7842,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "moss_01",
+      "path": "02_Undergrowth/moss_01/gltf/moss_01_4k.gltf",
+      "meshes": 12,
+      "nodes": 12,
+      "triangles_all_meshes": 204,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "nettle_plant",
+      "path": "02_Undergrowth/nettle_plant/gltf/nettle_plant_4k.gltf",
+      "meshes": 6,
+      "nodes": 6,
+      "triangles_all_meshes": 31304,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "periwinkle_plant",
+      "path": "02_Undergrowth/periwinkle_plant/gltf/periwinkle_plant_4k.gltf",
+      "meshes": 6,
+      "nodes": 6,
+      "triangles_all_meshes": 34350,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND"
+      ]
+    },
+    {
+      "asset": "searsia_burchellii",
+      "path": "02_Undergrowth/searsia_burchellii/gltf/searsia_burchellii_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 616336,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "searsia_lucida",
+      "path": "02_Undergrowth/searsia_lucida/gltf/searsia_lucida_4k.gltf",
+      "meshes": 7,
+      "nodes": 7,
+      "triangles_all_meshes": 377192,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "shrub_01",
+      "path": "02_Undergrowth/shrub_01/gltf/shrub_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 156012,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "shrub_02",
+      "path": "02_Undergrowth/shrub_02/gltf/shrub_02_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 27254,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "shrub_03",
+      "path": "02_Undergrowth/shrub_03/gltf/shrub_03_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 8287,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "shrub_04",
+      "path": "02_Undergrowth/shrub_04/gltf/shrub_04_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 27327,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "shrub_sorrel_01",
+      "path": "02_Undergrowth/shrub_sorrel_01/gltf/shrub_sorrel_01_4k.gltf",
+      "meshes": 11,
+      "nodes": 11,
+      "triangles_all_meshes": 3319,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "weed_plant_02",
+      "path": "02_Undergrowth/weed_plant_02/gltf/weed_plant_02_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 11116,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "MASK"
+      ]
+    },
+    {
+      "asset": "wild_rooibos_bush",
+      "path": "02_Undergrowth/wild_rooibos_bush/gltf/wild_rooibos_bush_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 27519,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "BLEND",
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "bark_debris_01",
+      "path": "03_Deadwood_and_Roots/bark_debris_01/gltf/bark_debris_01_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 193406,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "dead_tree_trunk",
+      "path": "03_Deadwood_and_Roots/dead_tree_trunk/gltf/dead_tree_trunk_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 101802,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "dead_tree_trunk_02",
+      "path": "03_Deadwood_and_Roots/dead_tree_trunk_02/gltf/dead_tree_trunk_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 83128,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "dry_branches_medium_01",
+      "path": "03_Deadwood_and_Roots/dry_branches_medium_01/gltf/dry_branches_medium_01_4k.gltf",
+      "meshes": 3,
+      "nodes": 3,
+      "triangles_all_meshes": 16803,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "pine_roots",
+      "path": "03_Deadwood_and_Roots/pine_roots/gltf/pine_roots_4k.gltf",
+      "meshes": 2,
+      "nodes": 2,
+      "triangles_all_meshes": 162693,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "root_cluster_01",
+      "path": "03_Deadwood_and_Roots/root_cluster_01/gltf/root_cluster_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 225261,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "root_cluster_02",
+      "path": "03_Deadwood_and_Roots/root_cluster_02/gltf/root_cluster_02_4k.gltf",
+      "meshes": 8,
+      "nodes": 8,
+      "triangles_all_meshes": 339641,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "single_root",
+      "path": "03_Deadwood_and_Roots/single_root/gltf/single_root_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 61027,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "tree_stump_01",
+      "path": "03_Deadwood_and_Roots/tree_stump_01/gltf/tree_stump_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 41046,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "tree_stump_02",
+      "path": "03_Deadwood_and_Roots/tree_stump_02/gltf/tree_stump_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 62345,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "boulder_01",
+      "path": "04_Rocks_and_Cliffs/boulder_01/gltf/boulder_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 66122,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_land_rocks_02",
+      "path": "04_Rocks_and_Cliffs/coast_land_rocks_02/gltf/coast_land_rocks_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1291146,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_land_rocks_03",
+      "path": "04_Rocks_and_Cliffs/coast_land_rocks_03/gltf/coast_land_rocks_03_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1096655,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_land_rocks_04",
+      "path": "04_Rocks_and_Cliffs/coast_land_rocks_04/gltf/coast_land_rocks_04_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1086668,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_rocks_01",
+      "path": "04_Rocks_and_Cliffs/coast_rocks_01/gltf/coast_rocks_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 679936,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_rocks_02",
+      "path": "04_Rocks_and_Cliffs/coast_rocks_02/gltf/coast_rocks_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1260423,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_rocks_03",
+      "path": "04_Rocks_and_Cliffs/coast_rocks_03/gltf/coast_rocks_03_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 813464,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coast_rocks_05",
+      "path": "04_Rocks_and_Cliffs/coast_rocks_05/gltf/coast_rocks_05_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 771724,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coastal_cliff_01",
+      "path": "04_Rocks_and_Cliffs/coastal_cliff_01/gltf/coastal_cliff_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 461824,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coastal_cliff_02",
+      "path": "04_Rocks_and_Cliffs/coastal_cliff_02/gltf/coastal_cliff_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 943284,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "coastal_cliff_04",
+      "path": "04_Rocks_and_Cliffs/coastal_cliff_04/gltf/coastal_cliff_04_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 1537926,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "mountainside",
+      "path": "04_Rocks_and_Cliffs/mountainside/gltf/mountainside_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 153472,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulder_02",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulder_02/gltf/namaqualand_boulder_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 97964,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulder_03",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulder_03/gltf/namaqualand_boulder_03_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 64826,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulder_04",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulder_04/gltf/namaqualand_boulder_04_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 59066,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulder_05",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulder_05/gltf/namaqualand_boulder_05_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 89618,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulder_06",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulder_06/gltf/namaqualand_boulder_06_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 109114,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_boulders_01",
+      "path": "04_Rocks_and_Cliffs/namaqualand_boulders_01/gltf/namaqualand_boulders_01_4k.gltf",
+      "meshes": 2,
+      "nodes": 2,
+      "triangles_all_meshes": 40850,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_rocks_01",
+      "path": "04_Rocks_and_Cliffs/namaqualand_rocks_01/gltf/namaqualand_rocks_01_4k.gltf",
+      "meshes": 4,
+      "nodes": 4,
+      "triangles_all_meshes": 85716,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "namaqualand_stones_01",
+      "path": "04_Rocks_and_Cliffs/namaqualand_stones_01/gltf/namaqualand_stones_01_4k.gltf",
+      "meshes": 5,
+      "nodes": 5,
+      "triangles_all_meshes": 70124,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_07",
+      "path": "04_Rocks_and_Cliffs/rock_07/gltf/rock_07_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 14844,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_09",
+      "path": "04_Rocks_and_Cliffs/rock_09/gltf/rock_09_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 12416,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_face_01",
+      "path": "04_Rocks_and_Cliffs/rock_face_01/gltf/rock_face_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 20174,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_face_02",
+      "path": "04_Rocks_and_Cliffs/rock_face_02/gltf/rock_face_02_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 29566,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_moss_set_01",
+      "path": "04_Rocks_and_Cliffs/rock_moss_set_01/gltf/rock_moss_set_01_4k.gltf",
+      "meshes": 6,
+      "nodes": 6,
+      "triangles_all_meshes": 63127,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "rock_moss_set_02",
+      "path": "04_Rocks_and_Cliffs/rock_moss_set_02/gltf/rock_moss_set_02_4k.gltf",
+      "meshes": 7,
+      "nodes": 7,
+      "triangles_all_meshes": 57647,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "sand_rocks_small_01",
+      "path": "04_Rocks_and_Cliffs/sand_rocks_small_01/gltf/sand_rocks_small_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 739469,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    },
+    {
+      "asset": "stone_01",
+      "path": "04_Rocks_and_Cliffs/stone_01/gltf/stone_01_4k.gltf",
+      "meshes": 1,
+      "nodes": 1,
+      "triangles_all_meshes": 53520,
+      "required_extensions": [],
+      "texture_transforms": [],
+      "alpha_modes": [
+        "OPAQUE"
+      ]
+    }
+  ],
+  "errors": []
+}

@@ -1,15 +1,18 @@
 // GPU side of the weather: procedural atmosphere, volumetric clouds, cloud shadows, the lighting
 // cube map of the path tracer, the surface water grid and the weather composite.
 //
-// Per frame (all compute):
+// Per frame (all compute; atmosphere overhaul 2026-12-02, ATMOSPHERE_OVERHAUL_REPORT.md):
 //   Prepare (before path tracing / the scene pass)
 //     hydrology upload    the CPU surface water grid, when the simulation published a new state
-//     Transmittance LUT   only when the air changed (turbidity, fog)
-//     Weather Map         1024^2 cloud presence / tower height / anvil window, 160 km
-//     Cloud Layer Profile statistics of the cloud field per altitude (32 bins) and the
-//                         statistical beam transmittance of the sun from each altitude
-//     Cloud Shadow Map    512^2 optical depth of the cloud layer along the sun, 40 km (the
-//                         sun's whole path through the layer: explicit + statistical)
+//     Atmosphere LUTs     only when the air changed (turbidity, fog, precipitation): spectral
+//                         transmittance + Rayleigh-weighted transmittance (256 x 64), multiple
+//                         scattering Psi_ms and clear-sky irradiance (32 x 32 each)
+//     Weather Maps        1024^2 x layers: presence / column top / base / type, 160 km per layer
+//     Cloud Layer Profile per layer: statistics per altitude (32 bins), the statistical beam
+//                         transmittance from each altitude, a summary, and the two-stream
+//                         illumination cascade between the layers
+//     Cloud Shadow Map    512^2 RGBA: optical depth along the key light through layers >= k, 40 km
+//     Sky-View LUT        256 x 128 clear air behind the top cloud layer per view direction
 //     Sky Cube Face       one of six 256^2 faces (rotating), blended over its previous content:
 //                         the path tracer's sky light, reflections and miss radiance
 //     Sky Cube Mips       box-filtered mip chain (rough reflections of the raster weather shading)
@@ -53,6 +56,8 @@ struct WeatherViewInputs {
     // path tracer's cleared depth for debug lines): it is then in DEPTH_ATTACHMENT_OPTIMAL. Otherwise
     // its layout is undefined and it is transitioned from UNDEFINED.
     bool depthContentValid = false;
+    // Volumetric lighting scatters the key light in the air closer than this itself (metres, 0 = off).
+    float airHandoverMetres = 0.0f;
 };
 
 class WeatherRenderer {
@@ -70,6 +75,8 @@ public:
 
     VkDescriptorSetLayout setLayout() const { return m_setLayout; }
     VkDescriptorSet descriptorSet(uint32_t slot) const { return m_sets[slot & 1u]; }
+    // The sky as seen from the scene, cube view in VK_IMAGE_LAYOUT_GENERAL (valid once prepared).
+    VkImageView skyCubeView() const { return m_skyCube.view; }
 
     // Fills this slot's uniforms and records the prepare passes. Returns false when weather is off.
     bool recordPrepare(VkCommandBuffer cmd, uint32_t slot, const RenderSettings& settings, const WeatherViewInputs& view,
@@ -85,6 +92,7 @@ public:
         m_cubeFramesSinceReset = 0;
         m_shadowHistoryValid = false;
         m_profileReset = true;
+        m_layerMapValid = {};
     }
     // The latest sky light / cloud statistics the GPU measured (a few frames old; valid = false
     // until the first readback).
@@ -108,6 +116,8 @@ private:
     Image uploadSkyImage(const std::filesystem::path& path, const glm::vec4& fallback, const char* name, bool& loaded,
                          float* valueScale = nullptr);
     void loadNightSkyAssets();
+    void createBlueNoise();
+    void createSizedImages();
 
     static constexpr uint32_t kCubeMips = 9; // 256 .. 1
 
@@ -120,7 +130,9 @@ private:
     VkDescriptorPool m_pool = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_sets{};
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_lutPipeline = VK_NULL_HANDLE;
+    VkPipeline m_lutPipeline = VK_NULL_HANDLE;          // atmo_transmittance.comp
+    VkPipeline m_multiScatterPipeline = VK_NULL_HANDLE; // atmo_multiscatter.comp (Psi_ms + sky irradiance)
+    VkPipeline m_skyViewLutPipeline = VK_NULL_HANDLE;   // atmo_skyview.comp
     VkPipeline m_noisePipeline = VK_NULL_HANDLE;
     VkPipeline m_mapPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadowPipeline = VK_NULL_HANDLE;
@@ -138,14 +150,19 @@ private:
     VkSampler m_nearestClamp = VK_NULL_HANDLE;
 
     std::array<Buffer, 2> m_uniforms;
-    Image m_transmittance;   // 256 x 64 RGBA16F
+    Image m_transmittance;   // 256 x 64 RGBA32F: band-integrated sunlight transmittance
+    Image m_rayleighLut;     // 256 x 64 RGBA32F: Rayleigh-weighted transmittance
+    Image m_multiScatter;    // 32 x 32 RGBA32F: Psi_ms
+    Image m_skyIrradiance;   // 96 x 32 RGBA32F: clear-sky light (irradiance up, mean radiance above / below)
+    Image m_skyViewLut;      // 256 x 128 RGBA32F: clear air behind the top cloud layer
     Image m_shapeNoise;      // 128^3 RGBA8
     Image m_detailNoise;     // 32^3 RGBA8
-    Image m_weatherMap;      // 1024^2 RGBA16F: presence, tower top, anvil, cell random
-    Image m_weatherMap2;     // 1024^2 RGBA16F: cloud base, local cloud type, density, erosion
-    std::array<Image, 2> m_cloudShadow; // 512^2 R32F, ping-pong by slot (temporal accumulation)
+    Image m_warpNoise;       // 64^3 RGBA8: vector noise (domain warp, base undulation)
+    Image m_blueNoise;       // 64^2 R16 UNORM: void-and-cluster ranks
+    Image m_weatherMap;      // 1024^2 x kMaxCloudLayers RGBA16F array: presence, column top, column base, local type
+    std::array<Image, 2> m_cloudShadow; // 512^2 RGBA32F, ping-pong by slot (temporal accumulation)
     Image m_skyCube;         // 6 x 256^2 RGBA16F, 9 mips (cube view for sampling)
-    Image m_cloudProfile;    // 32 x 3 RGBA32F: cloud statistics per altitude / far-field transmittance (Sun, Moon)
+    Image m_cloudProfile;    // 32 x (layers x 5) RGBA32F: per layer statistics, far fields (Sun, Moon), summary, illumination
     Image m_milkyWay;        // 2048 x 1024 RGBA16F mips: Milky Way / diffuse starlight (J2000), units
     Image m_moonAlbedo;      // 2048 x 1024 RGBA16F mips: lunar albedo pattern (near-side mean 1)
     Image m_moonNormal;      // 2048 x 1024 RGBA16F mips: lunar normals (east, north, up)
@@ -188,7 +205,15 @@ private:
     glm::vec4 m_lutKey{-1.0f};
     bool m_lutValid = false;
     glm::vec4 m_lastCloudKey{-1.0f};
-    glm::vec2 m_mapCentre{0.0f};     // this frame's weather / shadow map centre (cloud space, m)
+    glm::vec2 m_mapCentre{0.0f};     // this frame's cloud shadow map centre (world ground frame, m)
+    uint32_t m_skyDivisor = 2;       // sky view resolution divisor the sized images were created with
+    // Weather maps are regenerated one layer per frame (round robin); each slice keeps the centre it was
+    // generated with (the shaders read it from the uniforms), so a slice never swims.
+    std::array<glm::vec2, 4> m_layerMapCentre{};
+    std::array<bool, 4> m_layerMapValid{};
+    std::array<float, 4> m_layerMapKey{};
+    uint32_t m_mapRoundRobin = 0;
+    VkExtent2D m_requestedExtent{};
     glm::vec2 m_shadowCentre{0.0f};  // centre of the last cloud shadow map written
     int m_shadowWrittenSlot = -1;
     bool m_shadowHistoryValid = false;

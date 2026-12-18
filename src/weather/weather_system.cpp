@@ -31,6 +31,20 @@ glm::vec2 cloudLayer(const WeatherParams& p) {
     return {base, top};
 }
 
+glm::vec2 windAtAltitude(const WeatherParams& p, float h) {
+    const auto vec = [](float speed, float directionDeg) {
+        const float r = directionDeg * kPi / 180.0f;
+        return glm::vec2(std::sin(r), std::cos(r)) * speed;
+    };
+    const glm::vec2 ground = vec(std::max(p.windSpeed, 0.0f), p.windDirection);
+    const glm::vec2 aloft = vec(std::max(p.windAloftSpeed, 0.0f), p.windAloftDirection);
+    if (h <= 5000.0f) {
+        const float s = std::pow(std::clamp(h / 5000.0f, 0.0f, 1.0f), 0.6f); // boundary layer: fast change near the ground
+        return ground + (aloft - ground) * s;
+    }
+    return aloft * (1.0f + 0.35f * std::min((h - 5000.0f) / 5000.0f, 1.0f));
+}
+
 WeatherSystem::WeatherSystem() {
     m_current = m_start = m_target = presetParams(m_lastPreset);
     computeFrame(0.0f);
@@ -77,6 +91,7 @@ void WeatherSystem::setDeterministic(uint32_t seed) {
     m_rng.seed(seed);
     m_time = 0.0;
     m_cloudOffset = glm::vec2(0.0f);
+    m_layerOffsets = {};
     m_evolution = 0.0f;
     m_strikes.clear();
     m_nextStrike = 1e30;
@@ -309,6 +324,86 @@ void WeatherSystem::computeFrame(float dt) {
     m_evolution += dt * (0.004f + 0.012f * p.convection);
     f.cloudOffset = m_cloudOffset;
     f.cloudEvolution = m_evolution;
+
+    // --- cloud layers (2026-12-02): primary, mid-level, cirrus; sorted, non-overlapping ---------------
+    {
+        const auto axis = [](float deg) {
+            const float r = deg * kPi / 180.0f;
+            return glm::vec2(std::sin(r), std::cos(r));
+        };
+        // Column tilt from the wind shear over a cloud element's life (~2 minutes of differential drift),
+        // capped at ~40 deg.
+        const auto applyShear = [&](CloudLayerDesc& l) {
+            const glm::vec2 dv = windAtAltitude(p, l.top) - windAtAltitude(p, l.base);
+            const float len = glm::length(dv);
+            l.shear = std::min(len * 120.0f / std::max(l.top - l.base, 100.0f), 0.8f);
+            l.shearDirection = len > 1e-3f ? dv / len : glm::vec2(1.0f, 0.0f);
+        };
+        const glm::vec2 primary = cloudLayer(p);
+        int n = 0;
+        float highest = 0.0f;
+        const float mids[3] = {0.5f * (primary.x + primary.y), 0.5f * (p.midBase + p.midTop), p.cirrusBase + 0.5f * p.cirrusThickness};
+        for (int i = 0; i < 3; ++i) m_layerOffsets[i] += windAtAltitude(p, mids[i]) * dt;
+        if (p.cloudCoverage > 0.001f || p.anvil > 0.001f) {
+            CloudLayerDesc l;
+            l.base = primary.x;
+            l.top = primary.y;
+            l.coverage = std::clamp(p.cloudCoverage, 0.0f, 1.0f);
+            l.extinction = kCloudExtinction * std::max(p.cloudDensity, 0.0f);
+            l.type = std::clamp(p.cloudType, 0.0f, 1.0f);
+            l.convection = std::clamp(p.convection, 0.0f, 1.0f);
+            l.erosion = std::clamp(p.erosion, 0.0f, 1.0f);
+            l.anvil = std::clamp(p.anvil, 0.0f, 1.0f);
+            l.offset = m_layerOffsets[0];
+            l.scale = std::max(p.cloudScale, 0.2f);
+            l.bandAxis = axis(p.cloudBandDirection);
+            l.stretch = std::clamp(p.cloudStretch, 1.0f, 12.0f);
+            l.undulation = std::clamp(p.cloudUndulation, 0.0f, 0.45f * (l.top - l.base));
+            l.dropletDiameter = l.type > 0.5f ? 22.0f : 16.0f;
+            l.detailScale = 450.0f * std::sqrt(l.scale);
+            applyShear(l);
+            f.cloudLayers[n++] = l;
+            highest = l.top;
+        }
+        if (p.midCoverage > 0.001f) {
+            CloudLayerDesc l;
+            l.base = std::max(p.midBase, highest + 200.0f);
+            l.top = std::max(p.midTop, l.base + 200.0f);
+            l.coverage = std::clamp(p.midCoverage, 0.0f, 1.0f);
+            l.extinction = kCloudExtinction * std::max(p.midDensity, 0.0f);
+            l.type = std::clamp(p.midType, 0.0f, 0.6f);
+            l.convection = 0.1f;
+            l.erosion = 0.55f;
+            l.offset = m_layerOffsets[1];
+            l.scale = 0.7f * std::max(p.cloudScale, 0.2f); // altocumulus elements are smaller
+            l.bandAxis = axis(p.cloudBandDirection);
+            l.stretch = std::clamp(p.midStretch, 1.0f, 12.0f);
+            l.undulation = std::clamp(p.midUndulation, 0.0f, 0.45f * (l.top - l.base));
+            l.dropletDiameter = 12.0f;
+            l.detailScale = 300.0f;
+            applyShear(l);
+            f.cloudLayers[n++] = l;
+            highest = l.top;
+        }
+        if (p.cirrus > 0.001f) {
+            CloudLayerDesc l;
+            l.base = std::max(p.cirrusBase, highest + 300.0f);
+            l.top = l.base + std::clamp(p.cirrusThickness, 200.0f, 4000.0f);
+            l.coverage = std::clamp(p.cirrus, 0.0f, 1.0f);
+            l.extinction = kIceExtinction;
+            l.ice = true;
+            l.erosion = 0.6f;
+            l.offset = m_layerOffsets[2];
+            l.scale = 1.5f;
+            l.bandAxis = axis(p.cloudBandDirection + 25.0f);
+            l.stretch = std::clamp(p.cirrusStretch, 1.0f, 12.0f);
+            l.detailScale = 800.0f;
+            applyShear(l);
+            f.cloudLayers[n++] = l;
+        }
+        for (int i = 0; i < n; ++i) f.cloudLayers[i].evolution = m_evolution * (f.cloudLayers[i].ice ? 0.5f : 1.0f);
+        f.cloudLayerCount = n;
+    }
 
     // --- clouds: beam transmittance, diffuse transmittance, sky light ---------------------------
     // Statistics of the layer: measured on the GPU from the actual density field when available

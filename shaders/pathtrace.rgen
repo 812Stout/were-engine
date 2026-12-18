@@ -2,7 +2,7 @@
 #extension GL_EXT_ray_tracing : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
-#ifdef SPECULAR_SPLIT
+#if defined(RR_GUIDES) || defined(SPECULAR_SPLIT)
 #extension GL_EXT_ray_query : require
 #endif
 #ifdef SHADER_EXECUTION_REORDERING
@@ -24,6 +24,10 @@
 //                    split remodulates to the same radiance (unbiased); this one lets the denoiser
 //                    reproject reflections through the reflected point and filter them by roughness.
 //                    All samples of a frame share the camera ray, so the G-buffer is exact.
+//   ray reconstruction (PT_FLAG_RR_GUIDES) the radiance as in reference mode plus the guide
+//                    buffers of DLSS Ray Reconstruction (diffuse / specular albedo, normal +
+//                    roughness, linear depth, motion, specular hit distance), with one Halton
+//                    sub-pixel jitter per frame for the whole image (renderer/ray_reconstruction.h).
 //
 // Light transport, per path vertex:
 //   emission         collected when a ray hits an emissive surface. With emissive sampling on,
@@ -75,6 +79,11 @@ bool weatherOn() { return false; }
 float weatherSunVisibility(vec3 position) { return 1.0; }
 #endif
 
+// Volumetric fire (FIRE variants only): see fire_pt.glsl.
+#ifdef FIRE
+#include "fire_pt.glsl"
+#endif
+
 layout(set = 0, binding = 5) uniform samplerCube environmentMap;
 layout(set = 0, binding = 6) uniform accelerationStructureEXT sceneTlas;
 layout(set = 3, binding = 0, rgba32f) uniform writeonly image2D sampleImage;
@@ -87,6 +96,13 @@ layout(set = 3, binding = 6, rgba16f) uniform writeonly image2D motionImage;
 layout(set = 3, binding = 13, rgba16f) uniform writeonly image2D specularSampleImage;
 layout(set = 3, binding = 14, rgba8) uniform writeonly image2D specularAlbedoImage;
 layout(set = 3, binding = 15, rgba16f) uniform writeonly image2D specularMotionImage;
+// DLSS Ray Reconstruction guides (PT_FLAG_RR_GUIDES).
+layout(set = 3, binding = 7, rgba8) uniform writeonly image2D rrDiffuseAlbedoImage;
+layout(set = 3, binding = 8, rgba8) uniform writeonly image2D rrSpecularAlbedoImage;
+layout(set = 3, binding = 9, rgba16f) uniform writeonly image2D rrNormalRoughnessImage;
+layout(set = 3, binding = 10, r32f) uniform writeonly image2D rrDepthImage;
+layout(set = 3, binding = 11, rg16f) uniform writeonly image2D rrMotionImage;
+layout(set = 3, binding = 12, r16f) uniform writeonly image2D rrHitDistanceImage;
 
 layout(location = 0) rayPayloadEXT HitPayload payload;
 
@@ -123,6 +139,11 @@ struct PrimaryHit {
 const bool kSpecularSplit = true;   // custom denoiser with the separate specular signal
 #else
 const bool kSpecularSplit = false;
+#endif
+#ifdef RR_GUIDES
+const bool kRrGuides = true;        // DLSS Ray Reconstruction inputs
+#else
+const bool kRrGuides = false;
 #endif
 
 // Signal split of the custom denoiser: evaluateBsdf() records the specular share of its value
@@ -184,6 +205,9 @@ vec3 evaluateBsdf(ShadingPoint sp, vec3 L, out float pdf) {
     vec3 specular = cookTorranceSpecular(NdotV, NdotL, NdotH, F, sp.roughness);
     vec3 diffuse = diffuseEnergyConservation(diffuseFresnel(sp.F0, NdotV, NdotL), sp.metallic) * sp.baseColor / PI;
     if (kSpecularSplit && splitSpecular) bsdfSpecularShare = specular / max(diffuse + specular, vec3(1e-12));
+#ifdef FIRE
+    fireSpecularShare = specular / max(diffuse + specular, vec3(1e-12));
+#endif
 
     float alpha = sp.roughness * sp.roughness;
     float pdfSpecular = distributionGGX(NdotH, sp.roughness) * smithG1(NdotV, alpha * alpha) / (4.0 * NdotV);
@@ -295,6 +319,14 @@ bool traceVisibility(vec3 origin, vec3 direction, float maxDistance, uint shadow
     rng = payload.rngState;
     rayCount += 1.0;
     shadowTransmittance = payload.emissive;
+#ifdef FIRE
+    if (payload.hitT < 0.0) {
+        rng = payload.rngState;
+        shadowTransmittance *= fireShadow(origin, direction, maxDistance, rng);
+        payload.hitT = -1.0;
+        return true;
+    }
+#endif
     return payload.hitT < 0.0;
 }
 
@@ -326,11 +358,68 @@ bool environmentNeeAt(uint bounce) {
 #endif
 }
 
+#ifdef FIRE
+// Direct light from the fires at a path vertex. Resampled importance sampling (Talbot et al. 2005):
+// several points inside the flames are drawn by emitted power, one is kept in proportion to the light
+// it would bring here unshadowed, and that one gets the shadow ray. Near a fire and between several
+// fires, power alone says little about what matters.
+vec3 fireDirect(ShadingPoint sp, vec3 origin, uint bounce, inout uint rng, inout float rayCount) {
+    if (!fireLightsScene()) return vec3(0.0);
+    int candidates = bounce == 0u ? 8 : 3;
+    float weightSum = 0.0, keptTarget = 0.0, keptDistance = 0.0;
+    vec3 kept = vec3(0.0), keptL = vec3(0.0), keptShare = vec3(0.0);
+    for (int i = 0; i < candidates; ++i) {
+        uint volume;
+        vec3 position, emission;
+        float pdf;
+        vec4 u = vec4(randomFloat(rng), (float(i) + randomFloat(rng)) / float(candidates), 0.0, 0.0);
+        vec3 u3 = vec3(randomFloat(rng), randomFloat(rng), randomFloat(rng));
+        float pick = randomFloat(rng);
+        if (!fireSampleEmission(u, u3, volume, position, emission, pdf)) continue;
+        vec3 toLight = position - sp.position;
+        float distanceSq = dot(toLight, toLight);
+        if (!(distanceSq > 1e-10)) continue;
+        float lightDistance = sqrt(distanceSq);
+        vec3 L = toLight / lightDistance;
+        float NdotL = dot(sp.N, L);
+        if (NdotL <= 0.0 || dot(sp.Ng, L) <= 0.0) continue;
+        float bsdfPdf;
+        vec3 f = evaluateBsdf(sp, L, bsdfPdf);
+        vec3 share = bsdfSpecularShare;
+        if (sp.roughness < kFireMirrorRoughness) { // the sampled direction gathers the specular share
+            f *= 1.0 - fireSpecularShare;
+            share = vec3(0.0);
+        }
+        // A surface inside the flames: points closer than half a grid cell would be unbounded.
+        float nearest = 0.5 * fire.volumes[volume].aabbMin.w;
+        vec3 value = emission * f * (NdotL / max(distanceSq, nearest * nearest));
+        float target = luminance(value);
+        float weight = target / pdf;
+        if (!(weight > 0.0) || isinf(weight)) continue;
+        weightSum += weight;
+        if (pick * weightSum < weight) {
+            kept = value;
+            keptTarget = target;
+            keptL = L;
+            keptDistance = lightDistance;
+            keptShare = share;
+        }
+    }
+    if (!(weightSum > 0.0) || !traceVisibility(origin, keptL, keptDistance * (1.0 - 1e-3), 0u, rng, rayCount)) return vec3(0.0);
+    bsdfSpecularShare = keptShare;
+    return directContribution(kept * (weightSum / (float(candidates) * keptTarget)) * shadowTransmittance);
+}
+#endif
+
 vec3 directLighting(ShadingPoint sp, uint bounce, bool lastVertex, inout uint rng, inout float rayCount,
                     out float emissiveCategoryProbability) {
     vec3 result = vec3(0.0);
     vec3 origin = rtOffsetRayOrigin(sp.position, sp.Ng);
     emissiveCategoryProbability = 0.0;
+
+#ifdef FIRE
+    result += fireDirect(sp, origin, bounce, rng, rayCount);
+#endif
 
     // --- sun -----------------------------------------------------------------------------------
     float sunRadius = frame.rtParams.z;
@@ -555,29 +644,42 @@ vec3 reflectionEstimate(vec3 origin, vec3 direction, inout uint rng, inout float
     traceRayEXT(sceneTlas, gl_RayFlagsNoneEXT, 0xFFu, 0u, 0u, 0u, origin, 0.0, direction, kRayMax, 0);
     rng = payload.rngState;
     rayCount += 1.0;
+    vec3 fireRadiance = vec3(0.0);
+    float fireT = 1.0;
+#ifdef FIRE
+    fireGatherShare = vec3(1.0);
+    fireRadiance = fireGather(origin, direction, payload.hitT < 0.0 ? kRayMax : payload.hitT, rng, fireT);
+    fireGatherShare = vec3(0.0);
+#endif
     if (payload.hitT < 0.0) {
         vec3 sky = skyLighting(payload.emissive, direction);
         float sunRadius = frame.rtParams.z;
         float cosMax = cos(sunRadius);
         if (sunRadius > 0.0 && dot(direction, normalize(frame.sunDirection.xyz)) >= cosMax)
             sky += frame.sunColor.rgb / (2.0 * PI * (1.0 - cosMax));
-        return sky;
+        return fireRadiance + fireT * sky;
     }
-    if ((payload.shadowLight & HIT_TRANSMISSIVE) != 0u) return vec3(0.0); // glass seen in glass: skipped
+    if ((payload.shadowLight & HIT_TRANSMISSIVE) != 0u) return fireRadiance; // glass seen in glass: skipped
     vec3 emitted = payload.emissive;
     ShadingPoint sp = makeShadingPoint(-direction);
     float emissiveCategory;
-    return emitted + directLighting(sp, 1u, true, rng, rayCount, emissiveCategory);
+    return fireRadiance + fireT * (emitted + directLighting(sp, 1u, true, rng, rayCount, emissiveCategory));
 }
 
 #endif
 
-const float kSkyHitDistance = 65504.0;
+// DLSS-RR guides of the camera ray's surface, written at the first hit of the frame's first
+// sample (set by main). The specular hit distance comes from one ray query along the mirror
+// direction (opaque geometry): a noise-free guide for glossy surfaces; rough surfaces report 0
+// (their reflections move with the surface).
+bool writeRrGuides = false;
+const float kRrSkyDepth = 1.0e5;
+const float kRrSkyHitDistance = 65504.0;
 
 // Distance along the mirror direction to the first opaque surface (ray query), for glossy
 // surfaces; 0 for rough ones (their reflections move with the surface), 65504 for the sky.
 float mirrorHitDistance(ShadingPoint sp, float roughnessLimit) {
-#ifdef SPECULAR_SPLIT
+#if defined(RR_GUIDES) || defined(SPECULAR_SPLIT)
     if (sp.roughness >= roughnessLimit) return 0.0;
     vec3 reflected = reflect(-sp.V, sp.N);
     if (!(dot(reflected, sp.Ng) > 0.0)) return 0.0; // also false for a NaN direction
@@ -589,14 +691,23 @@ float mirrorHitDistance(ShadingPoint sp, float roughnessLimit) {
     }
     float t = rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT
                   ? rayQueryGetIntersectionTEXT(query, true)
-                  : kSkyHitDistance;
-    return min(t, kSkyHitDistance);
+                  : kRrSkyHitDistance;
+    return min(t, kRrSkyHitDistance);
 #else
     return 0.0;
 #endif
 }
 
-// Halton (2, 3) point of a frame in [0, 1)^2 (64 phases), Halton frame jitter.
+void writeGuides(ShadingPoint sp) {
+    ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+    float NdotV = clamp(dot(sp.N, sp.V), 0.0, 1.0);
+    imageStore(rrDiffuseAlbedoImage, pixel, vec4(sp.baseColor * (1.0 - sp.metallic), 1.0));
+    imageStore(rrSpecularAlbedoImage, pixel, vec4(clamp(specularAlbedo(sp.F0, sp.roughness, NdotV), 0.0, 1.0), 1.0));
+    imageStore(rrNormalRoughnessImage, pixel, vec4(sp.N, sp.roughness));
+    imageStore(rrHitDistanceImage, pixel, vec4(mirrorHitDistance(sp, 0.6)));
+}
+
+// Halton (2, 3) point of a frame in [0, 1)^2 (64 phases), mirrored by RayReconstruction::jitter.
 float halton(uint index, uint base) {
     float f = 1.0;
     float result = 0.0;
@@ -636,6 +747,9 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
     primary.hitDistance = 0.0;
     bool split = kSpecularSplit && (pc.flags & (PT_FLAG_RECONSTRUCT | PT_FLAG_SPLIT)) == (PT_FLAG_RECONSTRUCT | PT_FLAG_SPLIT) &&
                  pc.debugMode == PT_DEBUG_NONE;
+#ifdef FIRE
+    fireGatherShare = vec3(0.0);
+#endif
     vec3 radianceAtFirstVertex = vec3(0.0); // emission + direct light of the camera ray's hit
     vec3 pathSpecularShare = vec3(0.0);     // specular share of the BSDF at the first sampled direction
 
@@ -671,6 +785,16 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
         rng = payload.rngState;
         rayCount += 1.0;
 
+#ifdef FIRE
+        // Fire and smoke along this segment. The camera's own segment (and its continuation through
+        // clear glass) belongs to the fire composite.
+        if (bounce > 0u) {
+            float fireT;
+            vec3 gathered = fireGather(origin, direction, payload.hitT < 0.0 ? kRayMax : payload.hitT, rng, fireT);
+            radiance += clampIndirect(throughput * gathered, bounce);
+            throughput *= fireT;
+        }
+#endif
         if (payload.hitT < 0.0) {
             vec3 environment = payload.emissive;
             if (bounce == 0u) {
@@ -717,7 +841,7 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
         // A glass sample that leaves on the wrong side of the surface ends the path - but only after
         // the camera hit is recorded as the pixel's primary surface. Ending it before (as until
         // 2026-11-16) left primary.hit false: the denoiser guides said 'sky' (far depth, grey albedo,
-        // no normal) for ~1/4 of the pixels of Bistro's rough bottles, and the denoiser drew the
+        // no normal) for ~1/4 of the pixels of Bistro's rough bottles, and DLSS-RR drew the
         // background there - the wall-coloured speckles.
 #ifdef TRANSMISSION
         bool glassAbsorbed = false;
@@ -879,6 +1003,7 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
             primary.roughness = sp.roughness;
             primary.emission = throughput * payload.emissive;
             if (split) primary.hitDistance = mirrorHitDistance(sp, 0.45);
+            if (kRrGuides && writeRrGuides) writeGuides(sp);
             switch (pc.debugMode) {
             case PT_DEBUG_ALBEDO: firstHitDebug = sp.baseColor; break;
             case PT_DEBUG_NORMAL: firstHitDebug = pow(payload.normal * 0.5 + 0.5, vec3(2.2)); break;
@@ -925,6 +1050,9 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
             previousBsdfPdf = 1e30;
             previousEmissiveCategory = 0.0;
             passDistance = 0.0;
+#ifdef FIRE
+            fireGatherShare = vec3(1.0);
+#endif
             if ((pc.flags & PT_FLAG_RUSSIAN_ROULETTE) != 0u && bounce >= (pc.bounceLimits & 0xFFFFu)) {
                 float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.95);
                 if (randomFloat(rng) >= survival) break;
@@ -960,6 +1088,9 @@ vec3 tracePath(vec3 origin, vec3 direction, float pixelSpread, inout uint rng, o
         splitSpecular = false;
         if (!sampled) break;
         throughput *= weight;
+#ifdef FIRE
+        fireGatherShare = sp.roughness < kFireMirrorRoughness ? fireSpecularShare : vec3(0.0);
+#endif
         previousBsdfPdf = pdf;
         previousEmissiveCategory = emissiveCategory;
         passDistance = 0.0;
@@ -996,14 +1127,15 @@ void main() {
     // Angle one pixel subtends, from the projection's vertical scale (1 / tan(fovY / 2)).
     float pixelSpread = 2.0 / (abs(frame.proj[1][1]) * size.y);
     bool reconstruct = (pc.flags & PT_FLAG_RECONSTRUCT) != 0u;
+    bool rrGuides = kRrGuides && (pc.flags & PT_FLAG_RR_GUIDES) != 0u;
     bool splitSignals = kSpecularSplit && reconstruct && (pc.flags & PT_FLAG_SPLIT) != 0u && pc.debugMode == PT_DEBUG_NONE;
     bool jitter = (pc.flags & PT_FLAG_JITTER) != 0u;
-    bool perFrame = reconstruct; // frame counter in sampleIndex, camera ray shared by the frame's samples
+    bool perFrame = reconstruct || rrGuides; // frame counter in sampleIndex, camera ray shared by the frame's samples
 
     // Reconstruction: one jittered camera ray per frame shared by all of the frame's samples.
-    // Halton option: the same offset for every pixel of a frame.
+    // Ray reconstruction: the same Halton offset for every pixel of a frame (DLSS jitter contract).
     uint frameRng = pcgHash(uint(pixel.x) + pcgHash(uint(pixel.y) + pcgHash(pc.sampleIndex + pcgHash(pc.seed ^ 0x68E31DA4u))));
-    vec2 frameJitter = (jitter && (pc.flags & PT_FLAG_HALTON) != 0u)
+    vec2 frameJitter = rrGuides || (jitter && (pc.flags & PT_FLAG_HALTON) != 0u)
                            ? vec2(halton(pc.sampleIndex % 64u + 1u, 2u), halton(pc.sampleIndex % 64u + 1u, 3u))
                        : jitter ? vec2(randomFloat(frameRng), randomFloat(frameRng))
                                 : vec2(0.5);
@@ -1033,12 +1165,40 @@ void main() {
         float rayCount;
         vec3 firstHitDebug;
         PrimaryHit hit;
+        writeRrGuides = rrGuides && s == 0u;
         vec3 radiance = tracePath(origin, direction, pixelSpread, rng, rayCount, firstHitDebug, hit);
         // Weather composite: distance to the camera ray's surface (aerial perspective, rain occlusion).
 #ifdef WEATHER
-        if (s == 0u && weatherOn())
-            imageStore(weatherDistanceImage, pixel, vec4(hit.hit ? length(hit.position - origin) : -1.0));
+        if (s == 0u && weatherOn()) {
+            // The image is at the output resolution; with DLSS-RR upscaling the rays are traced at
+            // a lower one, so each ray fills the block of output pixels it covers.
+            vec4 distanceValue = vec4(hit.hit ? length(hit.position - origin) : -1.0);
+            ivec2 outputSize = imageSize(weatherDistanceImage);
+            ivec2 launchSize = ivec2(gl_LaunchSizeEXT.xy);
+            if (outputSize == launchSize) {
+                imageStore(weatherDistanceImage, pixel, distanceValue);
+            } else {
+                ivec2 first = (pixel * outputSize) / launchSize;
+                ivec2 last = min(((pixel + 1) * outputSize) / launchSize, outputSize);
+                for (int y = first.y; y < last.y; ++y)
+                    for (int x = first.x; x < last.x; ++x)
+                        imageStore(weatherDistanceImage, ivec2(x, y), distanceValue);
+            }
+        }
 #endif
+#ifdef FIRE
+        // The same for the fire composite (which surfaces hide the fire).
+        if (s == 0u) {
+            vec4 fireDistanceValue = vec4(hit.hit ? length(hit.position - origin) : -1.0);
+            ivec2 fireOutput = imageSize(fireDistanceImage), fireLaunch = ivec2(gl_LaunchSizeEXT.xy);
+            ivec2 fireFirst = (pixel * fireOutput) / fireLaunch;
+            ivec2 fireLast = min(((pixel + 1) * fireOutput) / fireLaunch, min(fireOutput, fireFirst + 4));
+            for (int y = fireFirst.y; y < fireLast.y; ++y)
+                for (int x = fireFirst.x; x < fireLast.x; ++x)
+                    imageStore(fireDistanceImage, ivec2(x, y), fireDistanceValue);
+        }
+#endif
+        if (rrGuides && s == 0u) primary = hit;
 
         if (pc.debugMode == PT_DEBUG_RAY_COUNT) {
             // Blue = 1 ray per path, red = 32 or more.
@@ -1074,7 +1234,34 @@ void main() {
     }
 
     if (!reconstruct) {
-        imageStore(sampleImage, pixel, vec4(sum / float(samples), rayCountSum / float(samples)));
+        vec3 sampleColor = sum / float(samples);
+        if (rrGuides && (pc.flags & PT_FLAG_RR_CLAMP_COLOR) != 0u) sampleColor = min(sampleColor, vec3(65504.0));
+        imageStore(sampleImage, pixel, vec4(sampleColor, rayCountSum / float(samples)));
+        if (!rrGuides) return;
+        // --- DLSS-RR guides that do not depend on the material ---------------------------------
+        if (!primary.hit) {
+            imageStore(rrDiffuseAlbedoImage, pixel, vec4(0.5, 0.5, 0.5, 1.0));
+            imageStore(rrSpecularAlbedoImage, pixel, vec4(0.0));
+            vec4 skyNormal = vec4(0.0);
+            if ((pc.flags & PT_FLAG_RR_SKY_NORMAL) != 0u) {
+                vec2 ndc = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
+                vec4 target = frame.invViewProj * vec4(ndc, 1.0, 1.0);
+                skyNormal = vec4(-normalize(target.xyz / target.w - frame.cameraPosition.xyz), 1.0);
+            }
+            imageStore(rrNormalRoughnessImage, pixel, skyNormal);
+            imageStore(rrHitDistanceImage, pixel, vec4(kRrSkyHitDistance));
+        }
+        vec4 rrPoint = vec4(primary.position, 1.0);
+        if (!primary.hit) {
+            vec2 ndcCenter = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
+            vec4 target = frame.invViewProj * vec4(ndcCenter, 1.0, 1.0);
+            rrPoint = vec4(normalize(target.xyz / target.w - frame.cameraPosition.xyz), 0.0);
+        }
+        vec4 rrClip = frame.viewProj * rrPoint;
+        vec4 rrPrevClip = pc.prevViewProj * rrPoint;
+        vec2 rrMotion = reprojectionMotion(rrClip, rrPrevClip, size);
+        imageStore(rrMotionImage, pixel, vec4(rrMotion, 0.0, 0.0));
+        imageStore(rrDepthImage, pixel, vec4(primary.hit ? rrClip.w : kRrSkyDepth));
         return;
     }
 
@@ -1110,7 +1297,7 @@ void main() {
     vec2 specularMotion = motion;
     if (primary.hit && primary.hitDistance > 0.0) {
         vec3 viewDirection = normalize(primary.position - frame.cameraPosition.xyz);
-        vec4 virtualPoint = primary.hitDistance >= kSkyHitDistance ? vec4(viewDirection, 0.0)
+        vec4 virtualPoint = primary.hitDistance >= kRrSkyHitDistance ? vec4(viewDirection, 0.0)
                                                                      : vec4(primary.position + viewDirection * primary.hitDistance, 1.0);
         vec4 virtualPrevious = pc.prevViewProj * virtualPoint;
         specularMotion = reprojectionMotion(currentClip, virtualPrevious, size);

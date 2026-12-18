@@ -1,0 +1,191 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Indirect resolve (hybrid stage 2, full resolution). The opaque scene pass wrote direct light and
+// emission only (FRAME_FLAG_DEFERRED_AMBIENT); this pass adds the ambient term from the G-buffer:
+//
+//   diffuse  = kd * AO * (nearField + skyIrradiance(bentNormal) * openSky)
+//   specular = (F0 * A + B) * mix(environment(R) * AO * specularOcclusion, ssr, ssrConfidence)
+//
+// nearField / openSky / bentNormal come from SSILVB (upsampled with depth / normal weights), ssr
+// from the SSR passes. openSky is SSILVB's directional visibility (with weather: at most the coarse
+// hydrology sky visibility, which sees covers above the screen); the sky contributes only through
+// the directions no near-field sample occludes, so near and far field are not counted twice.
+// Without SSILVB and SSR the formulas reduce exactly to the forward shader's environmentLight() /
+// weatherEnvironmentLight(), which is the parity test of this pass.
+//
+// Also writes this frame's lit opaque image (pre-exposed) as next frame's radiance source, and the
+// stage 2 debug views.
+
+#define CUSTOM_PUSH_CONSTANTS
+#include "common.glsl"
+#include "pbr_brdf.glsl"
+#include "ssl_common.glsl"
+#ifdef WEATHER
+#define WEATHER_SET 3
+#include "sky_common.glsl"
+#include "weather_surface.glsl"
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2) uniform samplerCube irradianceMap;  // stores E / pi
+layout(set = 0, binding = 3) uniform samplerCube prefilteredMap;
+layout(set = 0, binding = 4) uniform sampler2D brdfLut;
+
+layout(set = SSL_SET, binding = 8, rgba16f) uniform writeonly image2D outRadiance;
+layout(set = SSL_SET, binding = 21) uniform sampler2D giA;
+layout(set = SSL_SET, binding = 22) uniform sampler2D giB;
+layout(set = SSL_SET, binding = 27) uniform sampler2D reflection;
+layout(set = SSL_SET, binding = 28, rgba16f) uniform image2D hdr;
+
+// Lagarde & de Rousiers 2014: specular occlusion from ambient visibility.
+float specularOcclusion(float NdotV, float visibility, float roughness) {
+    return clamp(pow(NdotV + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility, 0.0, 1.0);
+}
+
+// Joint bilateral upsampling of the half-resolution SSILVB result.
+void upsampleGi(ivec2 p, float z, vec3 n, out vec3 nearField, out float visibility, out vec3 bent) {
+    ivec2 halfSize = ivec2(ssl.halfScreen.xy);
+    ivec2 fullMax = ivec2(ssl.screen.xy) - 1;
+    vec2 fp = vec2(p) * 0.5;
+    ivec2 base = ivec2(floor(fp));
+    vec2 f = fp - vec2(base);
+    vec4 sumA = vec4(0.0);
+    vec3 sumBent = vec3(0.0);
+    float sumW = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1);
+        ivec2 t = min(base + o, halfSize - 1);
+        vec4 b = texelFetch(giB, t, 0);
+        if (b.b == 0.0) continue;
+        ivec2 tp = min(t * 2, fullMax);
+        float tz = linearDepth(texelFetch(sslDepth, tp, 0).r);
+        vec3 tn = decodeOctahedral(texelFetch(sslNormal, tp, 0).xy);
+        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        float w = (bilinear + 1e-3) * exp(-abs(tz - z) / (0.02 * z + 1e-3)) * pow(clamp(dot(n, tn), 0.0, 1.0), 8.0);
+        sumA += texelFetch(giA, t, 0) * w;
+        sumBent += decodeOctahedral(b.xy) * w;
+        sumW += w;
+    }
+    if (sumW < 1e-4) {
+        ivec2 t = min(base, halfSize - 1);
+        vec4 a = texelFetch(giA, t, 0);
+        nearField = a.rgb;
+        visibility = a.a;
+        bent = n;
+        return;
+    }
+    nearField = sumA.rgb / sumW;
+    visibility = sumA.a / sumW;
+    bent = length(sumBent) > 1e-4 ? normalize(sumBent) : n;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(ssl.screen.xy)))) return;
+    vec4 lit = imageLoad(hdr, p);
+    float depth = texelFetch(sslDepth, p, 0).r;
+    uint debugMode = ssl.frameInfo.z;
+    if (depth >= 1.0) { // sky: drawn by the scene pass, nothing to add
+        imageStore(outRadiance, p, lit);
+        if (debugMode != SSL_DEBUG_NONE && debugMode != SSL_DEBUG_GI && debugMode != SSL_DEBUG_SSR &&
+            debugMode != SSL_DEBUG_DIFFUSE && debugMode != SSL_DEBUG_SPECULAR)
+            imageStore(hdr, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) * ssl.screen.zw;
+    vec4 g = texelFetch(sslNormal, p, 0);
+    vec4 m = texelFetch(sslMaterial, p, 0);
+    vec3 N = decodeOctahedral(g.xy);
+    float roughness = g.z;
+    float occlusion = g.w;
+    vec3 baseColor = m.rgb;
+    float metallic = m.a;
+    vec3 position = worldPositionAt(uv, depth);
+    vec3 V = normalize(frame.cameraPosition.xyz - position);
+    float preExposure = frame.environmentParams.w;
+
+    // --- screen-space signals ------------------------------------------------------------------
+    vec3 nearField = vec3(0.0); // pre-exposed
+    float visibility = 1.0;
+    vec3 bent = N;
+    bool ssilvb = (ssl.frameInfo.y & SSL_FLAG_SSILVB) != 0u;
+    if (ssilvb) upsampleGi(p, linearDepth(depth), N, nearField, visibility, bent);
+    vec4 ssr = (ssl.frameInfo.y & SSL_FLAG_SSR) != 0u ? texelFetch(reflection, p, 0) : vec4(0.0);
+    float ssrConfidence = clamp(ssr.a, 0.0, 1.0);
+    vec3 ssrRadiance = ssr.a > 1e-4 ? ssr.rgb / ssr.a : vec3(0.0); // pre-exposed
+
+    // --- the forward shader's ambient term, with the screen-space signals plugged in -----------
+    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    vec3 F = fresnelSchlick(F0, NdotV);
+    vec3 kd = diffuseEnergyConservation(F, metallic) * baseColor;
+    vec2 scaleBias = texture(brdfLut, vec2(NdotV, roughness)).rg;
+    vec3 specularScale = F0 * scaleBias.x + scaleBias.y;
+    vec3 R = reflect(-V, N);
+    vec3 diffuse, specular;
+    float openSky = visibility;
+#ifdef WEATHER
+    // Geometric normal for the hydrology sky test, from the depth buffer's neighbours.
+    vec3 geometryNormal = N;
+    {
+        ivec2 size = ivec2(ssl.screen.xy);
+        ivec2 px = p + ivec2(p.x + 1 < size.x ? 1 : -1, 0);
+        ivec2 py = p + ivec2(0, p.y + 1 < size.y ? 1 : -1);
+        float dx = texelFetch(sslDepth, px, 0).r, dy = texelFetch(sslDepth, py, 0).r;
+        if (dx < 1.0 && dy < 1.0) {
+            vec3 ax = worldPositionAt((vec2(px) + 0.5) * ssl.screen.zw, dx) - position;
+            vec3 ay = worldPositionAt((vec2(py) + 0.5) * ssl.screen.zw, dy) - position;
+            vec3 c = cross(ax, ay);
+            if (length(c) > 1e-12) {
+                c = normalize(c);
+                geometryNormal = dot(c, N) < 0.0 ? -c : c;
+            }
+        }
+    }
+    float hydroVisibility = weatherSkyVisibility(position, geometryNormal);
+    openSky = ssilvb ? min(visibility, hydroVisibility) : hydroVisibility;
+    vec3 skyIrradiance = skyIrradianceSh(bent) / PI; // E / pi
+    vec3 environment = textureLod(weatherSkyCube, R, roughness * 8.0).rgb + lightningSkyRadiance();
+    diffuse = kd * skyIrradiance * (occlusion * openSky) * preExposure;
+    float specOcc = ssilvb ? specularOcclusion(NdotV, openSky, roughness) : openSky;
+    specular = environment * (occlusion * specOcc) * preExposure;
+#else
+    if ((frame.flags & FRAME_FLAG_ENVIRONMENT_LIGHTING) == 0u) {
+        vec3 ambient = mix(frame.ambientGround.rgb, frame.ambientSky.rgb, bent.y * 0.5 + 0.5);
+        diffuse = ambient * baseColor * (1.0 - metallic) * occlusion * openSky * preExposure;
+        specular = vec3(0.0);
+        specularScale = vec3(0.0);
+    } else {
+        float intensity = frame.environmentParams.x;
+        vec3 irradiance = texture(irradianceMap, bent).rgb;
+        diffuse = kd * irradiance * (occlusion * intensity * openSky) * preExposure;
+        vec3 environment = textureLod(prefilteredMap, R, roughness * frame.environmentParams.y).rgb;
+        float specOcc = ssilvb ? specularOcclusion(NdotV, openSky, roughness) : 1.0;
+        specular = environment * (occlusion * intensity * specOcc) * preExposure;
+    }
+#endif
+    // Near-field bounce light (already pre-exposed and occlusion-aware through the bitmask; the
+    // material AO still darkens it: cavities the depth buffer cannot resolve).
+    diffuse += kd * nearField * occlusion;
+    // Reflections: SSR where it found the reflected surface, the environment fallback elsewhere.
+    vec3 incomingSpecular = mix(specular, ssrRadiance, ssrConfidence);
+    specular = incomingSpecular * specularScale;
+
+    vec3 ambient = diffuse + specular;
+#ifdef WEATHER
+    if (weather.flags.w == WEATHER_DEBUG_DIRECT) ambient = vec3(0.0);
+#endif
+    vec3 color = lit.rgb + ambient;
+    imageStore(outRadiance, p, vec4(color, 1.0));
+
+    if (debugMode == SSL_DEBUG_GI) color = kd * nearField * occlusion;
+    else if (debugMode == SSL_DEBUG_VISIBILITY) color = vec3(pow(openSky, 2.2));
+    else if (debugMode == SSL_DEBUG_BENT_NORMAL) color = pow(bent * 0.5 + 0.5, vec3(2.2));
+    else if (debugMode == SSL_DEBUG_SSR) color = ssrRadiance * ssrConfidence;
+    else if (debugMode == SSL_DEBUG_SSR_CONFIDENCE) color = vec3(pow(ssrConfidence, 2.2));
+    else if (debugMode == SSL_DEBUG_DIFFUSE) color = diffuse;
+    else if (debugMode == SSL_DEBUG_SPECULAR) color = specular;
+    imageStore(hdr, p, vec4(color, lit.a));
+}

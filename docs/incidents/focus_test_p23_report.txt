@@ -1,0 +1,13 @@
+Focus test phases 2-3 (attached to PID 10060)
+[23:00:51] Phase 2: taking focus away from the engine: True
+[23:00:53] WINDOW: [  668.716] [INFO ] [window  ] [main] window focused -> unfocused after 668.7 s (framebuffer 1600x900)
+[23:01:17] WINDOW: [  694.332] [INFO ] [window  ] [main] window unfocused -> focused after 25.6 s (framebuffer 1600x900)
+[23:01:19] WINDOW: [  695.307] [INFO ] [window  ] [main] window focused -> unfocused after 1.0 s (framebuffer 1600x900)
+[23:10:54] Phase 3: engine minimized
+[23:10:56] WINDOW: [ 1271.436] [INFO ] [window  ] [main] window unfocused -> minimized after 576.1 s (framebuffer 1600x900); rendering paused (no GPU work is submitted while minimized)
+[23:10:56] WINDOW: [ 1271.436] [INFO ] [window  ] [main] framebuffer 0x0
+[23:20:54] Last trail: frame avg 8.2 ms, GPU 8.0 ms, slowest submit-to-present 14 ms | VRAM 2627 / 7329 MiB | validation errors 0 | log errors 1 | window unfocused 576 s
+[23:20:54] Phases 2 and 3 done; closing the engine normally
+[23:20:57] Engine exit code 
+[23:20:57] Windows display/GPU/error events (incl. phase 1): 0
+[23:20:57] RESULT: phases 2 and 3 completed with no abnormal signs

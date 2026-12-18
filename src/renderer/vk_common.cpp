@@ -245,7 +245,7 @@ void throwVkError(VkResult result, const char* expression, const char* file, int
     if (result == VK_ERROR_DEVICE_LOST) {
         reportGpuHang(expression, true);
         // After a device loss nothing more is asked of the driver. On 2026-11-15 11:54 the normal
-        // shutdown that followed a device loss (destroying every Vulkan object, releasing vendor libraries)
+        // shutdown that followed a device loss (destroying every Vulkan object, releasing DLSS / NGX)
         // crashed inside NVIDIA's user-mode driver (access violation in nvwgf2umx, dump
         // sponza_renderer.exe.2972.dmp). The process ends here instead; Windows releases its GPU
         // memory and driver state when the process exits. The log is complete and on disk, and the

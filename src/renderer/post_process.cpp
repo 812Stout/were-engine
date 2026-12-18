@@ -73,24 +73,25 @@ void PostProcess::init(VulkanContext& context, const std::filesystem::path& shad
     layoutInfo.pBindings = &binding;
     VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &m_setLayout));
 
-    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 3;
+    poolInfo.maxSets = 4;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
     VK_CHECK(vkCreateDescriptorPool(device, &poolInfo, nullptr, &m_pool));
     dbg::setObjectName(VK_OBJECT_TYPE_DESCRIPTOR_POOL, m_pool, "Post Descriptor Pool");
 
-    const VkDescriptorSetLayout layouts[3] = {m_setLayout, m_setLayout, m_setLayout};
-    VkDescriptorSet sets[3]{};
+    const VkDescriptorSetLayout layouts[4] = {m_setLayout, m_setLayout, m_setLayout, m_setLayout};
+    VkDescriptorSet sets[4]{};
     VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocInfo.descriptorPool = m_pool;
-    allocInfo.descriptorSetCount = 3;
+    allocInfo.descriptorSetCount = 4;
     allocInfo.pSetLayouts = layouts;
     VK_CHECK(vkAllocateDescriptorSets(device, &allocInfo, sets));
     m_hdrSet = sets[0];
     m_ldrSet = sets[1];
     m_shadowSet = sets[2];
+    m_opticsSet = sets[3];
 
     m_tonemapLayout = makeLayout(device, m_setLayout, sizeof(TonemapPush), VK_SHADER_STAGE_FRAGMENT_BIT, "Tonemap Layout");
     m_fxaaLayout = makeLayout(device, m_setLayout, sizeof(FxaaPush), VK_SHADER_STAGE_FRAGMENT_BIT, "FXAA Layout");
@@ -201,10 +202,20 @@ void PostProcess::setInputs(VkImageView hdr, VkImageView ldr, VkImageView shadow
     vkUpdateDescriptorSets(m_context->device, 3, writes, 0, nullptr);
 }
 
+void PostProcess::setOpticsInput(VkImageView optics) {
+    const VkDescriptorImageInfo info{m_pointSampler, optics, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = m_opticsSet;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(m_context->device, 1, &write, 0, nullptr);
+}
+
 void PostProcess::recordTonemap(VkCommandBuffer cmd, const TonemapParams& params, bool toLdr) {
     const TonemapPush push{params.exposure, params.tonemapper, params.mode, toLdr ? 1u : 0u, params.nightVisionCdPerUnit};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, toLdr ? m_tonemapToLdr : m_tonemapToSwapchain);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_tonemapLayout, 0, 1, &m_hdrSet, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_tonemapLayout, 0, 1, params.opticsInput ? &m_opticsSet : &m_hdrSet, 0, nullptr);
     vkCmdPushConstants(cmd, m_tonemapLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }

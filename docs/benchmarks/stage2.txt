@@ -1,0 +1,196 @@
+# Were stage 2 benchmarks (release, RTX 5060 Ti)
+
+run                                size        frame ms   GPU ms  GPU p99  SSL ms
+sponza raster, no weather          1920x1061      3.988    3.954    4.210     nan
+sponza hybrid, no weather          1920x1061      5.387    5.355    8.100   1.414
+sponza pt, no weather              1920x1061     16.713   13.502   14.340     nan
+sponza raster, weather clear       1920x1061      8.719    8.644    9.160     nan
+sponza hybrid, weather clear       1920x1061      8.949    8.900    9.980   1.384
+sponza pt, weather clear           1920x1061     21.998   21.971   24.080     nan
+bistro raster, no weather          1920x1061      2.344    2.311    2.650     nan
+bistro hybrid, no weather          1920x1061      3.379    3.348    3.660   1.112
+bistro pt, no weather              1920x1061     16.674   14.680   16.400     nan
+bistro raster, weather clear       1920x1061      7.909    7.882    8.370     nan
+bistro hybrid, weather clear       1920x1061      8.666    8.639    9.140   1.144
+bistro pt, weather clear           1920x1061     22.923   22.896   24.300     nan
+
+Stage 2 passes (ms):
+  sponza hybrid, no weather        SSILVB Trace=0.574  SSILVB Temporal=0.061  SSILVB Denoise=0.184  SSR Trace=0.253  SSR Temporal=0.062  Indirect Resolve=0.203  Transparent Pass=0.458  Screen-Space Lighting=1.414
+  sponza hybrid, weather clear     SSILVB Trace=0.528  SSILVB Temporal=0.058  SSILVB Denoise=0.159  SSR Trace=0.225  SSR Temporal=0.057  Indirect Resolve=0.284  Transparent Pass=0.567  Screen-Space Lighting=1.384
+  bistro hybrid, no weather        SSILVB Trace=0.556  SSILVB Temporal=0.058  SSILVB Denoise=0.161  SSR Trace=0.055  SSR Temporal=0.025  Indirect Resolve=0.181  Transparent Pass=0.021  Screen-Space Lighting=1.112
+  bistro hybrid, weather clear     SSILVB Trace=0.523  SSILVB Temporal=0.056  SSILVB Denoise=0.155  SSR Trace=0.052  SSR Temporal=0.023  Indirect Resolve=0.261  Transparent Pass=0.030  Screen-Space Lighting=1.144
+
+# Raw benchmark lines
+
+=== sponza raster, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather off --render-mode raster
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 15.03, compaction 0.85, TLAS 0.079; wall 43.7 ms
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 3.988 ms (251 fps), CPU work 0.315 ms, GPU 3.954 ms; scene 215 draws / 2.02M tris, shadows 1168 draws / 11.57M tris
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.203 Cascade 1=0.428 Cascade 2=0.559 Cascade 3=0.603 Debug Draw=0.001 FXAA=0.060 Frame=3.954 Hi-Z Build=0.046 Scene Opaque=1.551 Scene Pass=1.999 Scene Transparent=0.434 Shadows=1.794 Sky=0.001 Tonemap=0.028 
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 4.00 p90 4.15 p95 4.21 p99 4.30 max 12.66 ms, 1% low 153.5 fps
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 4.00 p90 4.15 p95 4.18 p99 4.21 max 4.23 ms, 1% low 236.6 fps
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK memory: process 1711 MiB of 7327 MiB budget, renderer 1134 MiB (textures 384, geometry 145, shadow maps 32, environment 255, render targets 237, acceleration structures 81, path tracer 0)
+[    7.781] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.19 s, scene load 0.17 s, GPU upload 0.19 s, environment 0.23 s
+[    7.906] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza hybrid, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather off --render-mode hybrid
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 15.07, compaction 0.85, TLAS 0.081; wall 43.6 ms
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 5.387 ms (186 fps), CPU work 0.354 ms, GPU 5.355 ms; scene 215 draws / 2.02M tris, shadows 1168 draws / 11.57M tris
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.206 Cascade 1=0.429 Cascade 2=0.553 Cascade 3=0.599 Debug Draw=0.001 FXAA=0.061 Frame=5.355 Hi-Z Build=0.054 Indirect Resolve=0.203 SSILVB Denoise=0.184 SSILVB Temporal=0.061 SSILVB Trace=0.574 SSR Temporal=0.062 SSR Trace=0.253 Scene Opaque=1.514 Scene Pass=1.527 Scene Transparent=0.447 Screen-Space Lighting=1.414 Shadows=1.788 Sky=0.002 Tonemap=0.025 Transparent Pass=0.458 
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 5.31 p90 5.53 p95 5.71 p99 8.12 max 9.23 ms, 1% low 114.9 fps
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 5.27 p90 5.46 p95 5.64 p99 8.10 max 8.30 ms, 1% low 122.1 fps
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK memory: process 1711 MiB of 7327 MiB budget, renderer 1134 MiB (textures 384, geometry 145, shadow maps 32, environment 255, render targets 237, acceleration structures 81, path tracer 0)
+[    8.626] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.19 s, scene load 0.16 s, GPU upload 0.19 s, environment 0.24 s
+[    8.749] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza pt, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather off --render-mode pt --pt-spp 1 --pt-bounces 4 --fps-cap 60 --denoiser dlss-rr --rr-scale 0.667
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK renderer: path tracing (1 spp per frame, 4 bounces, sun NEE on, MIS on, Russian roulette from bounce 2, power-weighted point lights, environment sampling off, emissive sampling on; reconstruction: spatial on (5 x 3x3), temporal on, TAA on, jitter on); shadow technique n/a; parallax mapping off
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 15.20, compaction 0.85, TLAS 0.081; wall 46.7 ms
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows off, FXAA off, environment on, sky on, debug view lit
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 16.713 ms (60 fps), CPU work 0.395 ms, GPU 13.502 ms; scene 0 draws / 0.00M tris, shadows 0 draws / 0.00M tris
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): DLSS Ray Reconstruction=3.194 Debug Draw=0.002 Frame=13.502 Path Tracing=13.476 Ray Dispatch=10.276 Tonemap=0.018 
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 16.67 p90 16.67 p95 16.69 p99 16.84 max 35.54 ms, 1% low 46.4 fps
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 13.46 p90 13.49 p95 14.02 p99 14.34 max 14.43 ms, 1% low 69.5 fps
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK memory: process 1967 MiB of 7327 MiB budget, renderer 1174 MiB (textures 384, geometry 145, shadow maps 32, environment 255, render targets 237, acceleration structures 81, path tracer 40)
+[   16.358] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.22 s, scene load 0.17 s, GPU upload 0.20 s, environment 0.23 s
+[   16.497] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza raster, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather clear --sky-quality low --weather-freeze --render-mode raster
+[   10.604] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 11.50, compaction 0.46, TLAS 0.076; wall 41.0 ms
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 8.719 ms (115 fps), CPU work 0.589 ms, GPU 8.644 ms; scene 215 draws / 2.02M tris, shadows 1254 draws / 12.27M tris
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.293 Cascade 1=0.487 Cascade 2=0.552 Cascade 3=0.570 Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 Debug Draw=0.001 FXAA=0.059 Frame=8.644 Hi-Z Build=0.044 Scene Opaque=2.046 Scene Pass=2.601 Scene Transparent=0.540 Shadows=1.903 Sky=0.001 Sky Cube Face=0.763 Sky Cube Mips=0.050 Sky Lighting=0.028 Sky Resolve=0.016 Sky View=1.397 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.028 Weather Composite=2.401 Weather Composite Pass=0.892 Weather Maps=0.373 Weather Prepare=1.583 
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 8.66 p90 8.87 p95 8.96 p99 9.35 max 47.15 ms, 1% low 47.6 fps
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 8.62 p90 8.80 p95 8.88 p99 9.16 max 9.37 ms, 1% low 108.1 fps
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK memory: process 1711 MiB of 7327 MiB budget, renderer 1115 MiB (textures 384, geometry 145, shadow maps 32, environment 237, render targets 237, acceleration structures 81, path tracer 0)
+[   10.605] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.22 s, scene load 0.16 s, GPU upload 0.19 s, environment 0.23 s
+[   10.870] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza hybrid, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather clear --sky-quality low --weather-freeze --render-mode hybrid
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 11.44, compaction 0.46, TLAS 0.078; wall 37.6 ms
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 8.949 ms (112 fps), CPU work 0.594 ms, GPU 8.900 ms; scene 215 draws / 2.02M tris, shadows 1254 draws / 12.27M tris
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.317 Cascade 1=0.527 Cascade 2=0.560 Cascade 3=0.583 Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 Debug Draw=0.001 FXAA=0.058 Frame=8.900 Hi-Z Build=0.044 Indirect Resolve=0.284 SSILVB Denoise=0.159 SSILVB Temporal=0.058 SSILVB Trace=0.528 SSR Temporal=0.057 SSR Trace=0.225 Scene Opaque=1.894 Scene Pass=1.908 Scene Transparent=0.560 Screen-Space Lighting=1.384 Shadows=1.988 Sky=0.001 Sky Cube Face=0.538 Sky Cube Mips=0.043 Sky Lighting=0.028 Sky Resolve=0.016 Sky View=0.958 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.028 Transparent Pass=0.567 Weather Composite=1.571 Weather Composite Pass=0.510 Weather Maps=0.379 Weather Prepare=1.323 
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 9.32 p90 9.80 p95 9.92 p99 10.12 max 25.49 ms, 1% low 55.5 fps
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 9.34 p90 9.76 p95 9.86 p99 9.98 max 10.44 ms, 1% low 98.4 fps
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK memory: process 1711 MiB of 7327 MiB budget, renderer 1115 MiB (textures 384, geometry 145, shadow maps 32, environment 237, render targets 237, acceleration structures 81, path tracer 0)
+[   10.874] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.25 s, scene load 0.17 s, GPU upload 0.18 s, environment 0.22 s
+[   11.069] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== sponza pt, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\main1_sponza\NewSponza_Main_glTF_003.gltf --weather clear --sky-quality low --weather-freeze --render-mode pt --pt-spp 1 --pt-bounces 4 --fps-cap 60 --denoiser dlss-rr --rr-scale 0.667
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK renderer: path tracing (1 spp per frame, 4 bounces, sun NEE on, MIS on, Russian roulette from bounce 2, power-weighted point lights, environment sampling off, emissive sampling on; reconstruction: spatial on (5 x 3x3), temporal on, TAA on, jitter on); shadow technique n/a; parallax mapping off
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 115 BLAS / 405 geometries / 3.75M triangles, 115 TLAS instances; BLAS 81.1 MiB (uncompacted 221.7), TLAS 0.04 MiB; build GPU ms: BLAS 11.46, compaction 0.46, TLAS 0.076; wall 37.8 ms
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows off, FXAA off, environment on, sky on, debug view lit
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 21.998 ms (45 fps), CPU work 0.594 ms, GPU 21.971 ms; scene 0 draws / 0.00M tris, shadows 0 draws / 0.00M tris
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 DLSS Ray Reconstruction=3.203 Debug Draw=0.002 Frame=21.971 Path Tracing=18.059 Ray Dispatch=14.843 Sky Cube Face=0.715 Sky Cube Mips=0.042 Sky Lighting=0.024 Sky Resolve=0.016 Sky View=1.402 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.023 Weather Composite=2.370 Weather Composite Pass=0.859 Weather Maps=0.373 Weather Prepare=1.509 
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 21.78 p90 23.71 p95 23.87 p99 24.22 max 25.68 ms, 1% low 39.7 fps
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 21.77 p90 23.67 p95 23.82 p99 24.08 max 24.60 ms, 1% low 41.0 fps
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK memory: process 1967 MiB of 7327 MiB budget, renderer 1155 MiB (textures 384, geometry 145, shadow maps 32, environment 237, render targets 237, acceleration structures 81, path tracer 40)
+[   20.381] [INFO ] [bench   ] [main] BENCHMARK startup: total 5.20 s, scene load 0.17 s, GPU upload 0.18 s, environment 0.24 s
+[   20.674] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (1 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro raster, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather off --render-mode raster
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.72, compaction 1.68, TLAS 0.140; wall 47.4 ms
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 2.344 ms (427 fps), CPU work 0.451 ms, GPU 2.311 ms; scene 671 draws / 1.39M tris, shadows 2840 draws / 4.42M tris
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.162 Cascade 1=0.197 Cascade 2=0.253 Cascade 3=0.379 Debug Draw=0.001 FXAA=0.065 Frame=2.311 Hi-Z Build=0.046 Scene Opaque=1.127 Scene Pass=1.151 Scene Transparent=0.007 Shadows=0.992 Sky=0.001 Tonemap=0.033 
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 2.35 p90 2.56 p95 2.62 p99 2.72 max 2.81 ms, 1% low 361.7 fps
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 2.18 p90 2.50 p95 2.51 p99 2.65 max 2.66 ms, 1% low 377.0 fps
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK memory: process 2522 MiB of 7327 MiB budget, renderer 1694 MiB (textures 929, geometry 175, shadow maps 32, environment 255, render targets 237, acceleration structures 64, path tracer 0)
+[    8.669] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.10 s, scene load 1.95 s, GPU upload 0.38 s, environment 0.22 s
+[    8.805] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro hybrid, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather off --render-mode hybrid
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.75, compaction 1.69, TLAS 0.134; wall 46.3 ms
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 3.379 ms (296 fps), CPU work 0.546 ms, GPU 3.348 ms; scene 671 draws / 1.39M tris, shadows 2840 draws / 4.42M tris
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.160 Cascade 1=0.197 Cascade 2=0.253 Cascade 3=0.383 Debug Draw=0.001 FXAA=0.066 Frame=3.348 Hi-Z Build=0.045 Indirect Resolve=0.181 SSILVB Denoise=0.161 SSILVB Temporal=0.058 SSILVB Trace=0.556 SSR Temporal=0.025 SSR Trace=0.055 Scene Opaque=1.040 Scene Pass=1.055 Scene Transparent=0.013 Screen-Space Lighting=1.112 Shadows=0.995 Sky=0.001 Tonemap=0.027 Transparent Pass=0.021 
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 3.36 p90 3.60 p95 3.65 p99 3.77 max 6.63 ms, 1% low 219.4 fps
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 3.43 p90 3.49 p95 3.62 p99 3.66 max 3.67 ms, 1% low 272.9 fps
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK memory: process 2522 MiB of 7327 MiB budget, renderer 1694 MiB (textures 929, geometry 175, shadow maps 32, environment 255, render targets 237, acceleration structures 64, path tracer 0)
+[    9.464] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.22 s, scene load 1.97 s, GPU upload 0.38 s, environment 0.22 s
+[    9.602] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro pt, no weather
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather off --render-mode pt --pt-spp 1 --pt-bounces 4 --fps-cap 60 --denoiser dlss-rr --rr-scale 0.667
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK renderer: path tracing (1 spp per frame, 4 bounces, sun NEE on, MIS on, Russian roulette from bounce 2, power-weighted point lights, environment sampling off, emissive sampling on; reconstruction: spatial on (5 x 3x3), temporal on, TAA on, jitter on); shadow technique n/a; parallax mapping off
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.97, compaction 1.68, TLAS 0.138; wall 46.7 ms
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows off, FXAA off, environment on, sky on, debug view lit
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 16.674 ms (60 fps), CPU work 0.380 ms, GPU 14.680 ms; scene 0 draws / 0.00M tris, shadows 0 draws / 0.00M tris
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): DLSS Ray Reconstruction=3.201 Debug Draw=0.002 Frame=14.680 Path Tracing=14.654 Ray Dispatch=11.447 Tonemap=0.018 
+[   21.035] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 16.67 p90 16.67 p95 16.67 p99 16.86 max 16.99 ms, 1% low 59.0 fps
+[   21.036] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 14.34 p90 15.80 p95 16.13 p99 16.40 max 16.93 ms, 1% low 60.0 fps
+[   21.036] [INFO ] [bench   ] [main] BENCHMARK memory: process 2522 MiB of 7327 MiB budget, renderer 1733 MiB (textures 929, geometry 175, shadow maps 32, environment 255, render targets 237, acceleration structures 64, path tracer 40)
+[   21.036] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.11 s, scene load 1.96 s, GPU upload 0.37 s, environment 0.23 s
+[   21.202] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (1 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro raster, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather clear --sky-quality low --weather-freeze --render-mode raster
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 10.04, compaction 1.26, TLAS 0.135; wall 48.0 ms
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 7.909 ms (126 fps), CPU work 0.663 ms, GPU 7.882 ms; scene 671 draws / 1.39M tris, shadows 2993 draws / 4.86M tris
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.126 Cascade 1=0.128 Cascade 2=0.279 Cascade 3=0.376 Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 Debug Draw=0.001 FXAA=0.062 Frame=7.882 Hi-Z Build=0.044 Scene Opaque=2.228 Scene Pass=2.263 Scene Transparent=0.016 Shadows=0.909 Sky=0.001 Sky Cube Face=0.798 Sky Cube Mips=0.049 Sky Lighting=0.025 Sky Resolve=0.016 Sky View=1.431 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.028 Weather Composite=2.945 Weather Composite Pass=1.405 Weather Maps=0.371 Weather Prepare=1.606 
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 7.90 p90 8.13 p95 8.20 p99 8.59 max 16.25 ms, 1% low 92.0 fps
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 7.85 p90 8.06 p95 8.14 p99 8.37 max 8.56 ms, 1% low 117.6 fps
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK memory: process 2530 MiB of 7327 MiB budget, renderer 1678 MiB (textures 929, geometry 175, shadow maps 32, environment 248, render targets 237, acceleration structures 64, path tracer 0)
+[   12.026] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.14 s, scene load 1.96 s, GPU upload 0.38 s, environment 0.22 s
+[   14.271] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro hybrid, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather clear --sky-quality low --weather-freeze --render-mode hybrid
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK renderer: rasterization; shadow technique shadow maps; parallax mapping off
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.78, compaction 1.70, TLAS 0.139; wall 48.7 ms
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows 2048x2048 px, 4 cascades, PCF radius 1, FXAA on, environment on, sky on, debug view lit
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 8.666 ms (115 fps), CPU work 0.704 ms, GPU 8.639 ms; scene 671 draws / 1.39M tris, shadows 2993 draws / 4.86M tris
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cascade 0=0.134 Cascade 1=0.137 Cascade 2=0.276 Cascade 3=0.379 Cloud Layer Profile=0.001 Cloud Shadow Map=0.013 Debug Draw=0.001 FXAA=0.061 Frame=8.639 Hi-Z Build=0.043 Indirect Resolve=0.261 SSILVB Denoise=0.155 SSILVB Temporal=0.056 SSILVB Trace=0.523 SSR Temporal=0.023 SSR Trace=0.052 Scene Opaque=1.845 Scene Pass=1.861 Scene Transparent=0.024 Screen-Space Lighting=1.144 Shadows=0.928 Sky=0.001 Sky Cube Face=0.751 Sky Cube Mips=0.050 Sky Lighting=0.026 Sky Resolve=0.016 Sky View=1.431 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.028 Transparent Pass=0.030 Weather Composite=2.945 Weather Composite Pass=1.406 Weather Maps=0.372 Weather Prepare=1.563 
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 8.65 p90 8.92 p95 8.97 p99 9.18 max 16.39 ms, 1% low 86.3 fps
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 8.61 p90 8.82 p95 8.90 p99 9.14 max 9.39 ms, 1% low 107.9 fps
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK memory: process 2530 MiB of 7327 MiB budget, renderer 1678 MiB (textures 929, geometry 175, shadow maps 32, environment 248, render targets 237, acceleration structures 64, path tracer 0)
+[   12.446] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.10 s, scene load 1.98 s, GPU upload 0.38 s, environment 0.22 s
+[   14.606] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (0 warnings, 1 errors logged)
+exit code: 0
+
+=== bistro pt, weather clear
+args: --no-settings --benchmark --frames 600 --width 1920 --height 1080 --vsync 0 --no-validation --scene <projects>\Bistro_v5_2\BistroExterior.fbx --weather clear --sky-quality low --weather-freeze --render-mode pt --pt-spp 1 --pt-bounces 4 --fps-cap 60 --denoiser dlss-rr --rr-scale 0.667
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK renderer: path tracing (1 spp per frame, 4 bounces, sun NEE on, MIS on, Russian roulette from bounce 2, power-weighted point lights, environment sampling off, emissive sampling on; reconstruction: spatial on (5 x 3x3), temporal on, TAA on, jitter on); shadow technique n/a; parallax mapping off
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK acceleration structures: 1296 BLAS / 1591 geometries / 2.83M triangles, 1296 TLAS instances; BLAS 63.5 MiB (uncompacted 169.3), TLAS 0.37 MiB; build GPU ms: BLAS 9.74, compaction 1.69, TLAS 0.135; wall 46.1 ms
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK config: 1920x1061, immediate, textures 2048 BC7/BC5, shading PBR (pbr_brdf.glsl), shadows off, FXAA off, environment on, sky on, debug view lit
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK result: 480 frames, frame 22.923 ms (44 fps), CPU work 0.657 ms, GPU 22.896 ms; scene 0 draws / 0.00M tris, shadows 0 draws / 0.00M tris
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK GPU passes (ms): Cloud Layer Profile=0.001 Cloud Shadow Map=0.014 DLSS Ray Reconstruction=3.199 Debug Draw=0.002 Frame=22.896 Path Tracing=18.438 Ray Dispatch=15.226 Sky Cube Face=0.714 Sky Cube Mips=0.042 Sky Lighting=0.024 Sky Resolve=0.016 Sky View=1.445 Sky-View LUT=0.001 Star Splat=0.006 Tonemap=0.023 Weather Composite=2.913 Weather Composite Pass=1.357 Weather Maps=0.371 Weather Prepare=1.510 
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK frame time distribution: p50 22.91 p90 23.73 p95 23.95 p99 24.92 max 38.75 ms, 1% low 30.2 fps
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK GPU time distribution: p50 22.87 p90 23.68 p95 23.92 p99 24.30 max 25.05 ms, 1% low 40.3 fps
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK memory: process 2522 MiB of 7327 MiB budget, renderer 1718 MiB (textures 929, geometry 175, shadow maps 32, environment 248, render targets 237, acceleration structures 64, path tracer 40)
+[   27.151] [INFO ] [bench   ] [main] BENCHMARK startup: total 7.14 s, scene load 1.98 s, GPU upload 0.37 s, environment 0.22 s
+[   27.524] [INFO ] [app     ] [main] Shut down cleanly with exit code 0 (1 warnings, 1 errors logged)
+exit code: 0
+
+Note on the hybrid Sponza p99 (8.1 ms): a single ~40 ms burst ~3 s into uncapped load in which
+all SSL compute passes slow 2-4x together (fixed-cost passes included). Same point every run,
+once in a 2400-frame run (p99 5.71 ms there), absent with --fps-cap 120. Most likely a GPU
+power-state transition; not proven.

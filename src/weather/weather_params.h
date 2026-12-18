@@ -24,6 +24,7 @@ enum class WeatherPreset : uint32_t {
     Thunderstorm,
     Fog,
     Snow,
+    TwilightDeck, // reference photographs (2026-12-02): stratocumulus / altocumulus bands after sunset
     Count
 };
 const char* presetName(WeatherPreset preset);
@@ -100,8 +101,30 @@ struct WeatherParams {
     float transitionSeconds = 20.0f;
     float audioVolume = 1.0f;
 
+    // --- cloud layers (atmosphere overhaul 2026-12-02) -----------------------------------------
+    // The primary layer is cloudCoverage .. cloudScale above. Bands: stratiform and altocumulus decks
+    // are elongated along an axis (rolls / bands / streets) and their bases undulate.
+    float cloudStretch = 1.5f;       // primary layer: elongation along the band axis (1 = isotropic)
+    float cloudBandDirection = 150.0f; // degrees clockwise from +Z: the axis the bands run along
+    float cloudUndulation = 120.0f;  // m: depth of the rolls of the primary layer's base / top
+    float midCoverage = 0.0f;        // mid-level layer (altostratus 0 .. altocumulus 0.3 .. castellanus 0.5)
+    float midBase = 3800.0f;         // m
+    float midTop = 4600.0f;          // m
+    float midType = 0.3f;
+    float midDensity = 0.6f;         // extinction multiplier (thinner droplets / lower water content than low clouds)
+    float midStretch = 2.5f;
+    float midUndulation = 150.0f;    // m
+    float cirrusBase = 8500.0f;      // m: the ice layer (coverage = cirrus above)
+    float cirrusThickness = 1200.0f; // m
+    float cirrusStretch = 5.0f;      // fibrous elongation along the band axis
+    float windAloftSpeed = 12.0f;    // m/s at 5 km (clouds drift with the wind at their own altitude)
+    float windAloftDirection = 75.0f; // degrees, direction the wind aloft blows TOWARDS
+    // Large-scale distribution: the water-cloud layers end this far from the observer towards the sun's (key
+    // light's) azimuth (the trailing edge of a front / a stratocumulus sheet). 0 = they continue.
+    float deckEdge = 0.0f;           // km
+
     // Iteration helpers: every field is a float, in declaration order.
-    static constexpr size_t kFieldCount = 45;
+    static constexpr size_t kFieldCount = 61;
     float* fields() { return &timeOfDay; }
     const float* fields() const { return &timeOfDay; }
 };

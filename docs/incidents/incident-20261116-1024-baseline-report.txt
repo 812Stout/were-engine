@@ -1,0 +1,10 @@
+Stage 1 baseline report
+[10:24:07] Command: "<were>\build\release\bin\sponza_renderer.exe" --render-mode pt --denoiser custom --weather off --vsync 1 --validation --settings "<temp>\gputest\test_settings.ini"
+[10:24:07] Started PID 26568, planned duration 300 s
+[10:24:21] ABNORMAL: engine exited early with code -1073741819
+[10:24:21] Engine exit code -1073741819 after 14 s
+[10:24:21] Warnings: 1
+  [    0.036] [WARN ] [app     ] [main] The previous run did not shut down (crash, system hang or power loss). Its log was kept: <were>\build\release\bin\sponza_renderer.crash-20261116-102407.log  (main.cpp:487)
+[10:24:21] Windows System errors / display events since start: 0; WER GPU or engine reports: 1
+  11/16/2026 10:24:19 AM 1001 Windows Error Reporting: Fault bucket 1428499389375223479, type 4
+[10:24:21] RESULT: ABNORMAL - stopped, logs preserved

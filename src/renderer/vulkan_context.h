@@ -21,7 +21,7 @@ struct ContextDesc {
     std::string layerSearchPath;      // directory holding VkLayer_khronos_validation.json (optional)
     bool enableRayTracing = true;     // use hardware ray tracing when the device supports it
     bool enableInvocationReorder = true; // shader execution reordering in the path tracer, if supported
-    // Optional extensions a vendor library needs (optional vendor libraries): enabled
+    // Optional extensions a vendor library needs (e.g. NGX for DLSS Ray Reconstruction): enabled
     // when the instance / the chosen device offers them, skipped (and logged) otherwise.
     std::vector<std::string> extraInstanceExtensions;
     std::function<std::vector<std::string>(VkInstance, VkPhysicalDevice)> extraDeviceExtensions;

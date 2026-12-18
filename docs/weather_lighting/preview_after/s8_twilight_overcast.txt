@@ -1,0 +1,5 @@
+DIAG preset overcast sun_elevation -4.24 deg | direct_sun_ground (after air) 0.000, x cloud beam T 0.6169 -> on horizontal 0.0000 | cloud_tau_vertical_mean 11.3 cloud_tau_slant_sun 0.5 cover 0.94 | regional_beam_T 0.6169 | diffuse_sky_E 0.0012 (clear-sky 0.0077) | ground_E 0.0012 | extinction_ground 0.057 /km (rain 0.000 snow 0.000) visibility 68.78 km | rain 0.0 mm/h | exposure +4.62 EV (meter 0.002)
+DIAG contrast | 0.25 km T 0.986 | 0.50 km T 0.972 | 1.00 km T 0.945 | 2.00 km T 0.893 | 5.00 km T 0.754 | 10.00 km T 0.570
+HDR sky luminance: mean 0.0003 p05 0.0003 p50 0.0003 p95 0.0004 (p95/p05 1.45)
+HDR ground luminance: mean 0.0001 p05 0.0001 p50 0.0001 p95 0.0001 (p95/p05 1.03)
+s8_twilight_overcast.png: overcast 480x270, sun elevation -4.2 deg azimuth -86, view yaw 270 pitch 8, exposure +4.62 EV; textures 6.9 s, render 0.3 s

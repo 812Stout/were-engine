@@ -1,27 +1,26 @@
+build/
+build-*/
+.vs/
+*.dmp
+*.obj
+*.exe
+*.pdb
+*.log
+
 # build outputs
 build/
 build-*/
 out/
 .vs/
-.vscode/
-CMakeUserPresets.json
 vcpkg_installed/
 
-# caches (scene / texture caches)
+# caches
 cache/
 
-# logs, crash dumps, diagnostics written next to the executable
-*.log
+# crash dumps and logs
 *.dmp
+*.log
 build_log*.txt
-gpu_compat.ini
-gpu_pipeline_compile.inprogress
-screenshots/
-ngx/
-
-# user settings
-*.ini
-settings*.txt
 
 # compiled binaries
 *.exe
@@ -29,11 +28,42 @@ settings*.txt
 *.obj
 *.pdb
 *.lib
+
+# editor, diagnostics, user settings, secrets
+.vscode/
+CMakeUserPresets.json
+gpu_compat.ini
+gpu_pipeline_compile.inprogress
+screenshots/
+ngx/
 *.ilk
 *.spv
-
-# local environment / secrets
-.env
-.env.*
 *.pem
 *.key
+
+# local settings
+.env
+.env.*
+
+# large media: kept on disk, not in version control
+assets/polyhaven_forest/**
+!assets/polyhaven_forest/*.txt
+!assets/polyhaven_forest/*.json
+!assets/polyhaven_forest/*.csv
+assets/sky/**/bsc5.json
+docs/**/*.png
+docs/**/*.dmp
+
+# Python bytecode, image captures of the check tools
+__pycache__/
+docs/**/*.pfm
+
+# Converted from a free download (tools/modular_house_import), 230 MB
+assets/modular_house/
+
+# downloads: scenes, SDKs, the package manager, this PC's build settings
+assets/scenes/
+assets/scans/
+sdk_downloads/
+vcpkg/
+local.bat

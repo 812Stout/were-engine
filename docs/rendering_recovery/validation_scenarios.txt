@@ -1,0 +1,16 @@
+01_clear_midday|<temp>/night/sc_s01_clear_noon.txt|court sky bistro|y
+02_overcast_midday|<temp>/night/sc_s02_overcast_noon.txt|court sky bistro|y
+03_golden_hour|<were>/assets/weather_presets/golden_hour_cumulonimbus.txt|court horizon bistro|y
+04_sunset|<temp>/night/sc_s03_sunset.txt|court sky bistro|y
+05_civil_twilight|<temp>/night/sc_s04_civil_twilight.txt|court sky bistro|n
+06_astro_twilight|<temp>/night/sc_s05_astro_twilight.txt|court sky bistro|n
+07_moonless|<temp>/night/sc_s06_moonless.txt|court sky bistro|n
+08_full_moon|<temp>/night/sc_s07_fullmoon.txt|court sky bistro|n
+09_bortle1|<temp>/night/sc_s08_rural_dark.txt|sky up|n
+10_bortle8|<temp>/night/sc_s09_urban.txt|sky up court|n
+11_heavy_rain_day|<were>/assets/weather_presets/heavy_rain.txt|court sky bistro|y
+11b_rain_night|<temp>/night/sc_s10_rain_night.txt|court sky|n
+12_cumulus|<were>/assets/weather_presets/partly_cloudy.txt|horizon up court|y
+13_cumulonimbus|<were>/assets/weather_presets/thunderstorm.txt|horizon up|y
+13b_towering|<were>/assets/weather_presets/towering_cumulus.txt|horizon up|y
+14_stratus|<were>/assets/weather_presets/overcast.txt|horizon up court|y

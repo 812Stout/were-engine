@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "optics_common.glsl"
+
+// The image as the camera records it: veiling glare, lens flare, diffraction star, vignette.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = OPTICS_SET, binding = 5) uniform sampler2D hdrColor;
+layout(set = OPTICS_SET, binding = 6) uniform sampler2D bloomColor;
+layout(set = OPTICS_SET, binding = 7) uniform sampler2D flareColor;
+layout(set = OPTICS_SET, binding = 8, rgba16f) uniform writeonly image2D target;
+
+// Light diffracted at the straight edges of the aperture. Far from the sun (beyond its disc) the
+// Fraunhofer pattern of a polygon is a pair of streaks perpendicular to each edge: along a streak the
+// power per radian is  l lambda / (4 pi^2 A phi^2)  for an edge of length l and an aperture of area A;
+// across it, the streak is as wide as the sun. Independent of resolution and exposure; it lengthens
+// with the f-number, as in photographs.
+vec3 starburst(vec2 ndc) {
+    vec2 t = ndc * optics.tanHalf.xy, s = optics.sunNdc.xy * optics.tanHalf.xy;
+    vec2 phi = (t - s) / (1.0 + dot(s, s));
+    float N = max(optics.lens.x, 1.0), blades = clamp(optics.lens.y, 3.0, 16.0);
+    float a = 0.5 * 0.001 * optics.sensor.z / N;                        // circumradius (m)
+    float l = 2.0 * a * sin(OPTICS_PI / blades), A = 0.5 * blades * a * a * sin(2.0 * OPTICS_PI / blades);
+    float R = max(optics.sunDirection.w, 1e-3);
+    float power = 0.0;
+    for (int i = 0; i < int(blades); ++i) {
+        float angle = (float(i) + 0.5) * 2.0 * OPTICS_PI / blades - optics.lens.z;
+        vec2 n = vec2(cos(angle), sin(angle));
+        float along = dot(phi, n), across = dot(phi, vec2(-n.y, n.x));
+        float w = R + 0.5 * optics.lens.w * abs(along);                 // curved blades fan the streak out
+        float profile = 2.0 / (OPTICS_PI * w * w) * sqrt(max(w * w - across * across, 0.0));
+        power += profile / (along * along + R * R);
+    }
+    const vec3 kWavelength = vec3(610e-9, 550e-9, 465e-9);
+    return power * l / (4.0 * OPTICS_PI * OPTICS_PI * A) * kWavelength;
+}
+
+float hash(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return float(v.x) / 4294967296.0;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = imageSize(target);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size), ndc = uv * 2.0 - 1.0;
+
+    vec4 hdr = texelFetch(hdrColor, pixel, 0);
+    vec3 color = hdr.rgb;
+    if (optics.bloom.w > 0.0) { // lateral chromatic aberration: the colours' images differ in size
+        vec2 shift = ndc * dot(ndc, ndc) * 0.5 * optics.bloom.w * 0.01;
+        color.r = textureLod(hdrColor, uv + shift, 0.0).r;
+        color.b = textureLod(hdrColor, uv - shift, 0.0).b;
+    }
+    if (optics.bloom.x > 0.0) color = mix(color, textureLod(bloomColor, uv, 0.0).rgb, optics.bloom.x);
+    if (optics.sunNdc.z > 0.5 && sunState.visibility > 0.0) {
+        color += textureLod(flareColor, uv, 0.0).rgb;
+        if (optics.flare.y > 0.0) color += starburst(ndc) * optics.sunColor.rgb * (sunState.visibility * optics.flare.y);
+    }
+    if (optics.bloom.z > 0.0) { // the cosine-fourth law
+        vec2 t = ndc * optics.tanHalf.xy;
+        float c2 = 1.0 / (1.0 + dot(t, t));
+        color *= mix(1.0, c2 * c2, optics.bloom.z);
+    }
+    if (optics.fireScale.w > 0.5) // white balance
+        color = max(vec3(dot(optics.balance[0].rgb, color), dot(optics.balance[1].rgb, color), dot(optics.balance[2].rgb, color)), 0.0);
+    if (optics.flare.w > 0.0) { // photon noise: its amplitude is the square root of the signal
+        float u = hash(uvec3(pixel, uint(optics.cameraPosition.w))), v = hash(uvec3(pixel.yx, uint(optics.cameraPosition.w) + 7919u));
+        float gauss = sqrt(-2.0 * log(max(u, 1e-6))) * cos(2.0 * OPTICS_PI * v);
+        float luma = max(dot(color, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+        color *= max(1.0 + gauss * optics.flare.w * 0.05 / sqrt(luma + 0.02), 0.0);
+    }
+    imageStore(target, pixel, vec4(max(color, 0.0), hdr.a));
+}

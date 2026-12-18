@@ -1,6 +1,9 @@
 #include "weather/atmosphere_model.h"
 
+#include "weather/spectral.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace weather {
@@ -25,35 +28,60 @@ bool rayHitsPlanet(float r, float mu) {
     return disc >= 0.0f;
 }
 
+// Effective (band-averaged) coefficients of the spectral model for one turbidity (cached: the CPU calls
+// this in loops with a handful of distinct turbidities).
+const spectral::EffectiveCoefficients& coefficients(float turbidity) {
+    thread_local float cachedTurbidity = -1.0f;
+    thread_local spectral::EffectiveCoefficients cached;
+    if (turbidity != cachedTurbidity) {
+        cached = spectral::effectiveCoefficients(turbidity);
+        cachedTurbidity = turbidity;
+    }
+    return cached;
+}
+
+float ozoneProfile(float altitude) { return std::max(0.0f, 1.0f - std::abs(altitude - C::kOzoneCenter) / C::kOzoneHalfWidth); }
+
 glm::vec3 extinctionAt(float altitude, float turbidity) {
+    const spectral::EffectiveCoefficients& c = coefficients(turbidity);
     const float rayleigh = std::exp(-altitude / C::kRayleighScaleHeight);
     const float mie = std::exp(-altitude / C::kMieScaleHeight);
-    const float ozone = std::max(0.0f, 1.0f - std::abs(altitude - C::kOzoneCenter) / C::kOzoneHalfWidth);
-    return C::rayleighScattering() * rayleigh + (C::mieScatteringBase() + C::mieAbsorptionBase()) * (mie * turbidity) +
-           C::ozoneAbsorption() * ozone;
+    return c.rayleigh * rayleigh + (c.mieScattering + c.mieAbsorption) * mie + c.ozone * ozoneProfile(altitude);
 }
 
 } // namespace
 
-glm::vec3 opticalDepthToSpace(float altitude, float mu, float turbidity) {
+// Spectral: the density integrals of molecules, aerosols and ozone along the path (128 steps), then
+// the transmittance for 48 wavelengths integrated into the colour of the transmitted sunlight (the
+// GPU's transmittance LUT does exactly this: shaders/atmo_transmittance.comp).
+glm::vec3 transmittanceToSpace(float altitude, float mu, float turbidity) {
     const float r = C::kPlanetRadius + std::max(altitude, 0.0f);
-    if (rayHitsPlanet(r, mu)) return glm::vec3(1e9f);
+    if (rayHitsPlanet(r, mu)) return glm::vec3(0.0f);
     const float length = rayToSphere(r, mu, C::kAtmosphereTop);
-    if (length <= 0.0f) return glm::vec3(0.0f);
+    if (length <= 0.0f) return glm::vec3(1.0f);
     constexpr int kSteps = 128;
     const float dt = length / kSteps;
-    glm::vec3 depth(0.0f);
+    double molecules = 0.0, aerosols = 0.0, ozone = 0.0;
     for (int i = 0; i < kSteps; ++i) {
         const float t = (static_cast<float>(i) + 0.5f) * dt;
-        const float ri = std::sqrt(r * r + t * t + 2.0f * r * mu * t);
-        depth += extinctionAt(ri - C::kPlanetRadius, turbidity) * dt;
+        const float h = std::max(std::sqrt(r * r + t * t + 2.0f * r * mu * t) - C::kPlanetRadius, 0.0f);
+        molecules += std::exp(-h / C::kRayleighScaleHeight) * dt;
+        aerosols += std::exp(-h / C::kMieScaleHeight) * dt;
+        ozone += ozoneProfile(h) * dt;
     }
-    return depth;
+    std::array<float, spectral::kCount> T{};
+    for (int k = 0; k < spectral::kCount; ++k) {
+        const double tau = spectral::rayleighBeta(k) * molecules +
+                           (spectral::aerosolScattering(k, turbidity) + spectral::aerosolAbsorption(k, turbidity)) * aerosols +
+                           spectral::ozonePeakAbsorption(k) * ozone;
+        T[k] = static_cast<float>(std::exp(-std::min(tau, 80.0)));
+    }
+    return spectral::sunlightColour(T);
 }
 
-glm::vec3 transmittanceToSpace(float altitude, float mu, float turbidity) {
-    const glm::vec3 d = opticalDepthToSpace(altitude, mu, turbidity);
-    return glm::exp(-glm::min(d, glm::vec3(80.0f)));
+glm::vec3 opticalDepthToSpace(float altitude, float mu, float turbidity) {
+    const glm::vec3 T = transmittanceToSpace(altitude, mu, turbidity);
+    return -glm::log(glm::max(T, glm::vec3(1e-30f)));
 }
 
 glm::vec3 sunIrradianceAt(float altitude, float sunElevationDeg, float turbidity, float intensity) {
@@ -74,8 +102,8 @@ glm::vec3 skyIrradianceHorizontal(float sunElevationDeg, float turbidity, float 
     // azimuths, 12 steps per view ray, sun transmittance from the numeric optical depth. Plus a
     // multiple scattering term (~ 40 % of single scattering, bluish), as on the GPU.
     const glm::vec3 sunDir = sunDirectionFromAngles(sunElevationDeg, 0.0f);
-    const glm::vec3 rayleigh = C::rayleighScattering();
-    const glm::vec3 mie = C::mieScatteringBase() * turbidity;
+    const glm::vec3 rayleigh = coefficients(turbidity).rayleigh;
+    const glm::vec3 mie = coefficients(turbidity).mieScattering;
     const float g = 0.8f;
     glm::vec3 irradiance(0.0f);
     constexpr int kElev = 6, kAz = 8, kSteps = 12;
@@ -121,8 +149,8 @@ glm::vec3 skyIrradianceHorizontal(float sunElevationDeg, float turbidity, float 
 glm::vec3 skyRadiance(const glm::vec3& direction, float sunElevationDeg, float turbidity, float intensity) {
     const glm::vec3 sunDir = sunDirectionFromAngles(sunElevationDeg, 0.0f);
     const glm::vec3 dir = glm::normalize(direction);
-    const glm::vec3 rayleigh = C::rayleighScattering();
-    const glm::vec3 mie = C::mieScatteringBase() * turbidity;
+    const glm::vec3 rayleigh = coefficients(turbidity).rayleigh;
+    const glm::vec3 mie = coefficients(turbidity).mieScattering;
     const float g = 0.8f;
     const float nu = glm::dot(dir, sunDir);
     const float phaseR = 3.0f / (16.0f * kPi) * (1.0f + nu * nu);

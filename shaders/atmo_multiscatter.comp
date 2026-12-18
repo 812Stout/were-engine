@@ -1,0 +1,148 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Multiple scattering and sky irradiance lookup tables (2026-12-02), rebuilt with the transmittance LUTs.
+//
+//   mode 0  Psi_ms (Hillaire 2020, sec. 5.5), 32 x 32 over (sun zenith cosine, altitude). From each texel's
+//           point, 64 directions (8 x 8 stratified over the sphere) are integrated to the top of the
+//           atmosphere or the ground, accumulating
+//             L2   = second-order radiance: sigma_s T(x,p) T_sun(p) P_u dt  (+ the lit ground: albedo / pi mu T)
+//             f_ms = transfer of an isotropic unit source: sigma_s T(x,p) dt
+//           both averaged over the sphere with the isotropic phase 1/4pi. All higher orders, assuming each
+//           order is spread isotropically like the second: Psi_ms = L2 / (1 - f_ms). The sky / cloud /
+//           aerial-perspective shaders add sigma_s(p) Psi_ms(p) E_sun as the in-scattering of every order
+//           beyond the first. (Replaces the 4 pi average of the camera's sky cube used as one ambient
+//           source for all altitudes, one frame late.)
+//   mode 1  clear-sky light, 96 x 32 (three sections, see skyIrradiance): 8 x 16 directions per hemisphere,
+//           single scattering (Rayleigh-weighted LUT) + Psi_ms along each ray, per unit top-of-atmosphere
+//           irradiance. What lights the ground, the cloud tops and the cloud bases (cloud_layer.comp mode 2).
+
+#include "weather_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 34, rgba32f) uniform writeonly image2D multiScatterOut;
+layout(set = 0, binding = 36, rgba32f) uniform writeonly image2D skyIrradianceOut;
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint face;
+    uint frame;
+    float blend;
+} push;
+
+void texelToAltitudeSun(ivec2 pixel, out float r, out float muS) {
+    muS = float(pixel.x) / 31.0 * 2.0 - 1.0;
+    r = kPlanetRadius + max(float(pixel.y) / 31.0, 1e-4) * (kAtmosphereTop - kPlanetRadius);
+}
+
+void multiScatter(ivec2 pixel) {
+    float r, muS;
+    texelToAltitudeSun(pixel, r, muS);
+    vec3 o = vec3(0.0, r, 0.0);
+    vec3 sun = vec3(sqrt(max(1.0 - muS * muS, 0.0)), muS, 0.0);
+    const int kSqrt = 8;
+    const int kSteps = 24;
+    vec3 L2 = vec3(0.0), fms = vec3(0.0);
+    float albedo = weather.ozoneAbsorption.w;
+    for (int j = 0; j < kSqrt; ++j)
+        for (int i = 0; i < kSqrt; ++i) {
+            // Stratified uniform directions on the sphere.
+            float u = (float(i) + 0.5) / float(kSqrt), v = (float(j) + 0.5) / float(kSqrt);
+            float cosTheta = 1.0 - 2.0 * v;
+            float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+            float phi = 2.0 * W_PI * u;
+            vec3 d = vec3(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi));
+            vec2 top = raySphere(o, d, kAtmosphereTop);
+            vec2 ground = raySphere(o, d, kPlanetRadius);
+            bool hitsGround = ground.x > 0.0;
+            float tMax = hitsGround ? ground.x : max(top.y, 0.0);
+            float dt = tMax / float(kSteps);
+            vec3 throughput = vec3(1.0);
+            vec3 Ld = vec3(0.0), Fd = vec3(0.0);
+            for (int s = 0; s < kSteps; ++s) {
+                vec3 p = o + d * ((float(s) + 0.5) * dt);
+                float rp = length(p);
+                AirSample a = airAt(rp - kPlanetRadius);
+                vec3 sigmaS = airScattering(a);
+                vec3 Tsun = transmittanceToSpace(rp, dot(p / rp, sun));
+                vec3 Tstep = exp(-a.extinction * dt);
+                vec3 integral = (vec3(1.0) - Tstep) / max(a.extinction, vec3(1e-12));
+                Ld += throughput * sigmaS * Tsun * (1.0 / (4.0 * W_PI)) * integral;
+                Fd += throughput * sigmaS * integral;
+                throughput *= Tstep;
+            }
+            if (hitsGround) {
+                vec3 pg = o + d * ground.x;
+                vec3 n = normalize(pg);
+                float muG = dot(n, sun);
+                Ld += throughput * transmittanceToSpace(kPlanetRadius, muG) * (max(muG, 0.0) * albedo / W_PI);
+            }
+            L2 += Ld;
+            fms += Fd;
+        }
+    float invN = 1.0 / float(kSqrt * kSqrt);
+    L2 *= invN; // sphere solid angle 4 pi / N  x  isotropic phase 1 / 4 pi
+    fms *= invN;
+    vec3 psi = L2 / max(vec3(1.0) - fms, vec3(1e-3));
+    imageStore(multiScatterOut, pixel, vec4(psi, 1.0));
+}
+
+// Sky light LUT, 96 x 32 = three 32 x 32 sections over (sun zenith cosine, altitude), per unit irradiance:
+//   section 0  clear-sky irradiance on an up-facing surface (cosine weighted, upper hemisphere): the ground
+//   section 1  pi x average radiance of the upper hemisphere (uniform weight): the light a cloud VOLUME
+//              receives from above (a volume scatters radiance from every direction, not only from the zenith)
+//   section 2  pi x average radiance of the lower hemisphere, air only (rays end at the ground without its
+//              reflection, which cloud_layer.comp adds from the cascade): the sunlit air under a deck and the
+//              bright twilight band towards the sun that light cloud bases from below and from the side
+void skyIrradiance(ivec2 pixel, int section) {
+    float r, muS;
+    texelToAltitudeSun(pixel, r, muS);
+    vec3 o = vec3(0.0, r, 0.0);
+    vec3 sun = vec3(sqrt(max(1.0 - muS * muS, 0.0)), muS, 0.0);
+    const int kElevations = 8, kAzimuths = 16, kSteps = 20;
+    vec3 E = vec3(0.0);
+    float g = weather.mieAbsorption.w;
+    float hemisphere = section == 2 ? -1.0 : 1.0;
+    for (int e = 0; e < kElevations; ++e)
+        for (int az = 0; az < kAzimuths; ++az) {
+            // Section 0: uniform in cos(theta) (d omega = 2 pi / N, weight cos); sections 1, 2: uniform in
+            // solid angle (also uniform in cos theta), unweighted.
+            float cosTheta = (float(e) + 0.5) / float(kElevations);
+            float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+            float phi = (float(az) + 0.5) / float(kAzimuths) * 2.0 * W_PI;
+            vec3 d = vec3(sinTheta * cos(phi), hemisphere * cosTheta, sinTheta * sin(phi));
+            float nu = dot(d, sun);
+            vec2 ground = raySphere(o, d, kPlanetRadius);
+            float tMax = ground.x > 0.0 ? ground.x : max(raySphere(o, d, kAtmosphereTop).y, 0.0);
+            float dt = tMax / float(kSteps);
+            vec3 throughput = vec3(1.0), L = vec3(0.0);
+            for (int s = 0; s < kSteps; ++s) {
+                vec3 p = o + d * ((float(s) + 0.5) * dt);
+                float rp = length(p);
+                vec3 up = p / rp;
+                AirSample a = airAt(rp - kPlanetRadius);
+                float muP = dot(up, sun);
+                vec3 single = weather.rayleighScattering.rgb * (a.rayleighDensity * phaseRayleigh(nu)) * rayleighTransmittanceToSpace(rp, muP) +
+                              (a.mie * phaseMie(nu, g) + vec3(a.fog * phaseHg(nu, 0.6) + a.precip * phaseHg(nu, weather.precipitation2.z))) *
+                                  transmittanceToSpace(rp, muP);
+                vec3 S = single + airScattering(a) * multipleScattering(rp, muP);
+                vec3 Tstep = exp(-a.extinction * dt);
+                L += throughput * S * (vec3(1.0) - Tstep) / max(a.extinction, vec3(1e-12));
+                throughput *= Tstep;
+            }
+            E += L * (section == 0 ? cosTheta : 1.0);
+        }
+    // Section 0: E = 2 pi / N sum L cos. Sections 1, 2: pi x mean radiance = pi / N sum L.
+    E *= (section == 0 ? 2.0 * W_PI : W_PI) / float(kElevations * kAzimuths);
+    imageStore(skyIrradianceOut, ivec2(pixel.x + 32 * section, pixel.y), vec4(E, 1.0));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.y >= 32) return;
+    if (push.mode == 0u) {
+        if (pixel.x < 32) multiScatter(pixel);
+    } else if (pixel.x < 96) {
+        skyIrradiance(ivec2(pixel.x % 32, pixel.y), pixel.x / 32);
+    }
+}

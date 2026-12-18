@@ -1,29 +1,31 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Cloud layer profile: statistics of the actual cloud density field per altitude, and from them
-// the statistical transmittance of the sun's beam over paths too long to ray march.
+// Cloud layer profiles (generalised to several layers 2026-12-02): statistics of the actual cloud density
+// field of every layer per altitude, the statistical transmittance of the light beams over paths too long
+// to ray march, and the diffuse light between the layers.
 //
-//   mode 0  statistics: one workgroup per altitude bin (kCloudProfileBins between the layer's
-//           base and top), 64 threads x 96 samples along lines 150 m apart. The far field of a
-//           sun path is the field between the scene and the sun, so the lines run along the sun's
-//           azimuth on the sun side of the camera (0..74 km out, +-24 km across, shifted every
-//           frame); with a high sun (azimuth meaningless, paths short) they rotate and cover
-//           +-48 km around the camera. The result is blended over frames (push.blend = weight of
-//           the new estimate). Per bin: cloud fraction (share
-//           of samples with extinction > 2e-3 /m), mean cloud chord (cloudy length / number of
-//           cloud segments), mean in-cloud extinction, area-mean extinction. Density at lod 1
-//           with the same 0.85 erosion factor as the cloud shadow map.
-//   mode 1  far field: one workgroup, one thread per bin. Beam transmittance from the bin's
-//           altitude along the sun direction until the path leaves the layer (spherical shell,
-//           up to 400 km at a horizontal sun): binary Markov mixture of cloud and gaps
-//           (weather::markovPropagate in cloud_optics.cpp is the CPU twin), 48 segments, with the
-//           statistics of the altitude each segment is at. Plus the mean vertical optical depth
-//           above and below the bin (diffuse light, clouds.glsl cloudAmbient).
+//   mode 0  statistics: workgroup (bin, layer), 64 threads x 96 samples along lines 150 m apart. The far
+//           field of a beam is the field between the scene and the light, so the lines run along the key
+//           light's azimuth on its side of the camera (0..74 km out, +-24 km across, shifted every frame);
+//           with a high light (azimuth meaningless) they rotate and cover +-48 km around the camera.
+//           Blended over frames (push.blend = weight of the new estimate). Per bin: cloud fraction (share
+//           of samples with extinction > 2e-3 /m, 2e-4 for ice), mean cloud chord, mean in-cloud
+//           extinction, area-mean extinction. Density at lod 1 x 0.85 (no detail erosion).
+//   mode 1  far field: workgroup per layer, threads 0-31 the Sun, 32-63 the Moon, one per bin: beam
+//           transmittance from the bin's altitude along the light until the path leaves the layer
+//           (spherical shell, up to 400 km at a horizontal light): binary Markov mixture of cloud and
+//           gaps (cloud_optics.cpp markovPropagate is the CPU twin), 48 segments. Plus the mean vertical
+//           optical depth above / below the bin, and the layer summary (row 3).
+//   mode 2  illumination: one thread, the layers from the top down and back up (two-stream "adding"):
+//           diffuse irradiance falling onto each layer top (clear sky from skyIrradianceLut + light the
+//           layers above diffused), the beams at each top (the layers above crossed statistically,
+//           weather_common.glsl brokenLayerTransmittance), the diffuse light under the cloudy part of the
+//           base, the ground irradiance and the upward light at each base (ground reflection + the
+//           reflection of the lower layers' tops). Row 4 (weather_common.glsl).
 //
-// Output row 0 = statistics, row 1 = far field (see weather_common.glsl). Bounded loops only.
-// The statistics describe the field around the camera and are assumed to hold along the whole
-// path (a horizontally homogeneous deck beyond the weather map window) - documented approximation.
+// The statistics describe the field around the camera and are assumed to hold along the whole path (a
+// horizontally homogeneous layer beyond the weather map window) - documented approximation.
 
 #include "weather_common.glsl"
 #include "clouds.glsl"
@@ -40,7 +42,6 @@ layout(push_constant) uniform Push {
 
 const int kSamples = 96;
 const float kSpacing = 150.0;
-const float kCloudThreshold = 2e-3; // 1/m
 
 shared float sCloudy[64];
 shared float sStarts[64];
@@ -55,18 +56,19 @@ float hash11(uint x) {
     return float(x & 0xFFFFFFu) / 16777216.0;
 }
 
-float binAltitude(int bin) {
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
-    return base + (float(bin) + 0.5) / float(kCloudProfileBins) * (top - base);
+int row(int layer, int r) { return layer * kCloudProfileRows + r; }
+
+float binAltitude(int layer, int bin) {
+    return layerBase(layer) + (float(bin) + 0.5) / float(kCloudProfileBins) * (layerTop(layer) - layerBase(layer));
 }
 
 // Statistics of row 0 at altitude h, from this frame's image (mode 1 runs after mode 0 + barrier).
-vec4 statsAt(float h) {
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
+vec4 statsAt(int layer, float h) {
+    float base = layerBase(layer), top = layerTop(layer);
     float x = clamp((h - base) / max(top - base, 1.0) * float(kCloudProfileBins) - 0.5, 0.0, float(kCloudProfileBins - 1));
     int i0 = int(floor(x));
     int i1 = min(i0 + 1, kCloudProfileBins - 1);
-    return mix(imageLoad(cloudProfileOut, ivec2(i0, 0)), imageLoad(cloudProfileOut, ivec2(i1, 0)), x - float(i0));
+    return mix(imageLoad(cloudProfileOut, ivec2(i0, row(layer, 0))), imageLoad(cloudProfileOut, ivec2(i1, row(layer, 0))), x - float(i0));
 }
 
 // One homogeneous stretch of the Markov mixture (cover c, cloud chord, in-cloud extinction).
@@ -91,34 +93,37 @@ vec2 markovPropagate(vec2 psi, float cover, float chord, float sigma, float s) {
 
 void statistics() {
     int bin = int(gl_WorkGroupID.x);
+    int layer = int(gl_WorkGroupID.y);
+    if (layer >= cloudLayerCount()) return;
     uint lane = gl_LocalInvocationID.x;
-    float h = binAltitude(bin);
-    float offset = (float(lane) + hash11(push.frame * 64u + uint(bin))) / 64.0 - 0.5;
-    float shiftRandom = hash11(push.frame * 131u + uint(bin) * 7u + 3u);
-    vec2 cam = weather.cameraPosition.xz / weather.cameraPosition.w;
-    vec2 centre = cam - weather.cloudMotion.xy; // camera in cloud space
-    vec2 sunAz = celestialDirection(keyLight()).xz; // beams come from the key light's side
+    float h = binAltitude(layer, bin);
+    bool ice = weather.cloudLayers[layer].mapInfo.z > 0.5;
+    float threshold = ice ? 2e-4 : 2e-3;
+    uint salt = uint(layer) * 977u;
+    float offset = (float(lane) + hash11(push.frame * 64u + uint(bin) + salt)) / 64.0 - 0.5;
+    float shiftRandom = hash11(push.frame * 131u + uint(bin) * 7u + 3u + salt);
+    vec2 centre = worldGround(vec3(0.0, kPlanetRadius, 0.0)) - weather.cloudLayers[layer].motion.xy; // camera in cloud space
+    vec2 lightAz = celestialDirection(keyLight()).xz;
     vec2 along, origin;
-    if (length(sunAz) > 0.1) {
-        // Sun side: lines along the azimuth from the camera out to the weather map's fade (74 km).
-        along = normalize(sunAz);
+    if (length(lightAz) > 0.1) {
+        along = normalize(lightAz);
         vec2 across = vec2(-along.y, along.x);
         float lineLength = float(kSamples) * kSpacing;
         origin = centre + across * (offset * 48000.0) + along * (shiftRandom * (74000.0 - lineLength));
     } else {
-        // High sun: rotating lines over +-48 km around the camera (golden angle per frame).
-        float angle = float(push.frame) * 2.39996323 + float(bin) * 0.7;
+        float angle = float(push.frame) * 2.39996323 + float(bin) * 0.7 + float(layer) * 1.3;
         along = vec2(cos(angle), sin(angle));
         vec2 across = vec2(-along.y, along.x);
         origin = centre + across * (offset * 96000.0) + along * ((shiftRandom - 0.5) * 96000.0 - 0.5 * float(kSamples) * kSpacing);
     }
     float cloudy = 0.0, starts = 0.0, sigmaSum = 0.0;
     bool previous = false;
+    vec2 camWorld = weather.cameraPosition.xz / weather.cameraPosition.w;
     for (int i = 0; i < kSamples; ++i) {
         vec2 q = origin + along * (float(i) * kSpacing);
-        vec2 local = q - cam + weather.cloudMotion.xy;
-        float sigma = cloudDensity(vec3(local.x, kPlanetRadius + h, local.y), 1).density * weather.cloudMisc.y * 0.85;
-        bool inCloud = sigma > kCloudThreshold;
+        vec2 local = q + weather.cloudLayers[layer].motion.xy - camWorld; // planet frame
+        float sigma = cloudDensity(vec3(local.x, kPlanetRadius + h, local.y), layer, 1).sigma * 0.85;
+        bool inCloud = sigma > threshold;
         if (inCloud) {
             cloudy += 1.0;
             sigmaSum += sigma;
@@ -141,24 +146,21 @@ void statistics() {
     if (lane != 0u) return;
     float total = 64.0 * float(kSamples);
     float cover = sCloudy[0] / total;
-    vec4 previousStats = imageLoad(cloudProfileOut, ivec2(bin, 0));
+    vec4 previousStats = imageLoad(cloudProfileOut, ivec2(bin, row(layer, 0)));
     if (!(previousStats.y > 0.0) || any(isnan(previousStats))) previousStats = vec4(cover, 1500.0, 0.0, 0.0);
     float chord = sStarts[0] > 0.0 ? sCloudy[0] * kSpacing / sStarts[0] : previousStats.y;
     float sigmaCloud = sCloudy[0] > 0.0 ? sSigma[0] / sCloudy[0] : previousStats.z;
     vec4 current = vec4(cover, clamp(chord, kSpacing, 200000.0), sigmaCloud, cover * sigmaCloud);
-    // w (the area-mean extinction) is blended as such: it stays exact, cover x sigma of the
-    // blended values would not be.
-    vec4 blended = mix(previousStats, current, wSaturate(push.blend));
-    imageStore(cloudProfileOut, ivec2(bin, 0), blended);
+    imageStore(cloudProfileOut, ivec2(bin, row(layer, 0)), mix(previousStats, current, wSaturate(push.blend)));
 }
 
 void farField() {
-    // Threads 0..31: the Sun (row 1), 32..63: the Moon (row 2).
+    int layer = int(gl_WorkGroupID.x);
+    if (layer >= cloudLayerCount()) return;
     int light = int(gl_LocalInvocationID.x) / kCloudProfileBins;
     int bin = int(gl_LocalInvocationID.x) % kCloudProfileBins;
-    if (light > 1) return;
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
-    float h = binAltitude(bin);
+    float base = layerBase(layer), top = layerTop(layer);
+    float h = binAltitude(layer, bin);
     vec3 L = celestialDirection(light);
     vec3 o = vec3(0.0, kPlanetRadius + h, 0.0);
     float exitTop = raySphere(o, L, kPlanetRadius + top).y;
@@ -168,28 +170,127 @@ void farField() {
     pathEnd = min(pathEnd, 400000.0);
     const int kSegments = 48;
     float ds = pathEnd / float(kSegments);
-    vec4 s0 = statsAt(h);
+    vec4 s0 = statsAt(layer, h);
     vec2 psi = vec2(1.0 - clamp(s0.x, 0.0, 0.9999), clamp(s0.x, 0.0, 0.9999));
     for (int i = 0; i < kSegments; ++i) {
         float hs = length(o + L * ((float(i) + 0.5) * ds)) - kPlanetRadius;
-        vec4 st = statsAt(hs);
+        vec4 st = statsAt(layer, hs);
         psi = markovPropagate(psi, st.x, st.y, st.z, ds);
         if (psi.x + psi.y < 1e-7) break;
     }
     float transmittance = clamp(psi.x + psi.y, 0.0, 1.0);
-    // Mean vertical optical depth above / below this altitude (trapezoid over the bins).
     float binHeight = (top - base) / float(kCloudProfileBins);
-    float above = 0.5 * imageLoad(cloudProfileOut, ivec2(bin, 0)).w * binHeight;
+    float above = 0.5 * imageLoad(cloudProfileOut, ivec2(bin, row(layer, 0))).w * binHeight;
     float below = above;
+    float tau = 0.0, maxCover = 0.0, chordWeighted = 0.0, coverSum = 0.0;
     for (int k = 0; k < kCloudProfileBins; ++k) {
-        float w = imageLoad(cloudProfileOut, ivec2(k, 0)).w * binHeight;
+        vec4 st = imageLoad(cloudProfileOut, ivec2(k, row(layer, 0)));
+        float w = st.w * binHeight;
         if (k > bin) above += w;
         if (k < bin) below += w;
+        tau += w;
+        maxCover = max(maxCover, st.x);
+        chordWeighted += st.x * st.y;
+        coverSum += st.x;
     }
-    imageStore(cloudProfileOut, ivec2(bin, 1 + light), vec4(transmittance, above, below, 0.0));
+    imageStore(cloudProfileOut, ivec2(bin, row(layer, 1 + light)), vec4(transmittance, above, below, 0.0));
+    if (gl_LocalInvocationID.x == 0u) {
+        // Summary: the largest cover with the in-cloud extinction that conserves the layer's mean
+        // extinction (tau / thickness), so the Poisson crossing model reproduces the vertical optical depth.
+        float meanSigma = tau / max(top - base, 1.0);
+        float cover = max(maxCover, 1e-4);
+        float chord = coverSum > 1e-4 ? chordWeighted / coverSum : 1500.0;
+        imageStore(cloudProfileOut, ivec2(0, row(layer, 3)), vec4(maxCover, chord, meanSigma / cover, tau));
+    }
+}
+
+// Two-stream helpers (g = 0.85 for droplets).
+float diffuseThroughCloud(float tau) { return 1.0 / (1.0 + 0.75 * 0.15 * tau); }
+
+void illumination() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    int n = cloudLayerCount();
+    float albedo = weather.ozoneAbsorption.w;
+    bool moonOn = moonLightActive();
+    vec3 beamT = vec3(1.0, 1.0, 0.0);   // x Sun, y Moon: transmittance of the layers above
+    vec3 diffuseAbove = vec3(0.0);      // diffuse irradiance leaving the base of the layer above (all of it)
+    float coverAbove = 0.0;
+    float clearPrevious = 0.0;
+    vec3 clearAtBaseAbove = vec3(0.0);
+    vec3 reflected[kMaxCloudLayers];
+    float transmitted[kMaxCloudLayers];
+    for (int j = 0; j < kMaxCloudLayers; ++j) {
+        reflected[j] = vec3(0.0);
+        transmitted[j] = 1.0;
+    }
+    vec3 groundDiffuse = vec3(0.0);
+    for (int i = kMaxCloudLayers - 1; i >= 0; --i) {
+        if (i >= n) continue;
+        float rTop = kPlanetRadius + layerTop(i);
+        vec3 topPoint = vec3(0.0, rTop, 0.0);
+        // Volume light from above (mean radiance of the clear upper hemisphere, x pi).
+        vec3 clearTop = clearSkyAbove(rTop, weather.sunDirection.y) * weather.solarIrradiance.rgb;
+        if (moonOn) clearTop += clearSkyAbove(rTop, weather.moonDirection.y) * weather.moonIrradiance.rgb;
+        // Diffuse light onto this top: the clear sky (top layer), or what the layer above lets through plus
+        // the skylight of the clear air between the layers (lit by the beams that reach it).
+        vec3 downTop = (i == n - 1) ? clearTop : diffuseAbove + max(clearTop - clearAtBaseAbove, vec3(0.0)) * beamT.x;
+        vec3 sunTop = celestialLightAt(topPoint, 0) * beamT.x;
+        vec3 moonTop = moonOn ? celestialLightAt(topPoint, 1) * beamT.y : vec3(0.0);
+        vec4 summary = cloudLayerSummary(i);
+        float c = clamp(summary.x, 0.0, 1.0);
+        float tauCloud = summary.w / max(c, 0.01);
+        float tCloud = diffuseThroughCloud(tauCloud);
+        float muSun = max(weather.sunDirection.y, 0.0), muMoon = max(weather.moonDirection.y, 0.0);
+        vec3 beamsDown = sunTop * muSun + moonTop * muMoon;
+        vec3 beamDiffuseUnderCloud = sunTop * (muSun * cloudBeamDiffuse(tauCloud, tCloud, muSun)) +
+                                     moonTop * (muMoon * cloudBeamDiffuse(tauCloud, tCloud, muMoon));
+        vec3 underCloud = downTop * tCloud + beamDiffuseUnderCloud;
+        float tDiffuse = (1.0 - c) + c * tCloud;
+        vec3 belowBase = downTop * tDiffuse + c * beamDiffuseUnderCloud;
+        // Reflected by the cloud tops (albedo ~1: whatever the cloudy part does not transmit).
+        float directSun = exp(-min(tauCloud / max(muSun, 0.02), 80.0)), directMoon = exp(-min(tauCloud / max(muMoon, 0.02), 80.0));
+        vec3 beamTransmittedCloud = sunTop * (muSun * (directSun + cloudBeamDiffuse(tauCloud, tCloud, muSun))) +
+                                    moonTop * (muMoon * (directMoon + cloudBeamDiffuse(tauCloud, tCloud, muMoon)));
+        reflected[i] = c * (downTop * (1.0 - tCloud) + max(beamsDown - beamTransmittedCloud, vec3(0.0)));
+        transmitted[i] = tDiffuse;
+        float coverIncl = 1.0 - (1.0 - coverAbove) * (1.0 - c);
+        imageStore(cloudProfileOut, ivec2(0, row(i, 4)), vec4(downTop, coverAbove));
+        imageStore(cloudProfileOut, ivec2(1, row(i, 4)), vec4(underCloud, coverIncl));
+        imageStore(cloudProfileOut, ivec2(3, row(i, 4)), vec4(sunTop, 0.0));
+        imageStore(cloudProfileOut, ivec2(4, row(i, 4)), vec4(moonTop, 0.0));
+        // Beams below this layer: its statistical crossing along each light.
+        vec3 basePoint = vec3(0.0, kPlanetRadius + layerBase(i) + 1.0, 0.0);
+        beamT.x *= layerPathTransmittance(i, basePoint, weather.sunDirection.xyz);
+        beamT.y *= layerPathTransmittance(i, basePoint, weather.moonDirection.xyz);
+        diffuseAbove = belowBase;
+        coverAbove = coverIncl;
+        clearAtBaseAbove = clearSkyAbove(kPlanetRadius + layerBase(i), weather.sunDirection.y) * weather.solarIrradiance.rgb;
+        if (moonOn) clearAtBaseAbove += clearSkyAbove(kPlanetRadius + layerBase(i), weather.moonDirection.y) * weather.moonIrradiance.rgb;
+        groundDiffuse = belowBase;
+    }
+    if (n == 0) return;
+    // The ground: diffuse light below the lowest layer (+ the skylight of the air under it) and the beams.
+    vec3 g0 = vec3(0.0, kPlanetRadius + 1.0, 0.0);
+    vec3 clearGround = clearSkyIrradiance(kPlanetRadius + 1.0, weather.sunDirection.y) * weather.solarIrradiance.rgb;
+    vec3 clearBelowLowest = clearSkyIrradiance(kPlanetRadius + layerBase(0), weather.sunDirection.y) * weather.solarIrradiance.rgb;
+    vec3 groundE = groundDiffuse + max(clearGround - clearBelowLowest, vec3(0.0)) * beamT.x +
+                   celestialLightAt(g0, 0) * (max(weather.sunDirection.y, 0.0) * beamT.x);
+    if (moonOn) groundE += celestialLightAt(g0, 1) * (max(weather.moonDirection.y, 0.0) * beamT.y);
+    // Upward light at each base: the ground's reflection and the light of the air below the lowest deck (sunlit
+    // through the gaps, or from below the deck by a sun under its horizon: the twilight band), transmitted up
+    // through the lower layers, plus the reflection of the layer just below.
+    vec3 airBelow = clearAirBelow(kPlanetRadius + layerBase(0), weather.sunDirection.y) * weather.solarIrradiance.rgb;
+    if (moonOn) airBelow += clearAirBelow(kPlanetRadius + layerBase(0), weather.moonDirection.y) * weather.moonIrradiance.rgb;
+    vec3 up = albedo * groundE + airBelow * beamT.x;
+    for (int i = 0; i < kMaxCloudLayers; ++i) {
+        if (i >= n) break;
+        imageStore(cloudProfileOut, ivec2(2, row(i, 4)), vec4(up, 0.0));
+        up = reflected[i] + transmitted[i] * up;
+    }
 }
 
 void main() {
     if (push.mode == 0u) statistics();
-    else farField();
+    else if (push.mode == 1u) farField();
+    else illumination();
 }

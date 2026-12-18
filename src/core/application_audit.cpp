@@ -119,6 +119,19 @@ void Application::buildAuditItems() {
     add("denoiser", "split-screen comparison", E::Changes, none, [](S& s) { s.pathTracer.denoiser.compare = true; }, true);
     add("denoiser", "separate specular signal", E::Changes, none, [](S& s) { s.pathTracer.denoiser.specularSignal = true; }, true);
     add("denoiser", "Halton jitter", E::Changes, none, [](S& s) { s.pathTracer.denoiser.haltonJitter = true; }, true);
+    // DLSS Ray Reconstruction (the base state uses the custom backend so the items above test it).
+    const bool rrAvailable = m_renderer->pathTracer().rayReconstructionAvailable();
+    const auto useRr = [](S& s) { s.pathTracer.denoiser.backend = gfx::DenoiserBackend::DlssRayReconstruction; };
+    add("denoiser", "backend: DLSS Ray Reconstruction", rrAvailable ? E::Changes : E::NotApplicable, none, useRr, true);
+    items.back().noiseTolerant = true;
+    add("denoiser", "DLSS-RR preset", rrAvailable ? E::Changes : E::NotApplicable,
+        [useRr](S& s) { useRr(s); s.pathTracer.denoiser.rrPreset = 4; },
+        [useRr](S& s) { useRr(s); s.pathTracer.denoiser.rrPreset = 6; }, true);
+    items.back().noiseTolerant = true;
+    // Custom-denoiser settings must not change the DLSS-RR image beyond its run-to-run noise.
+    add("denoiser", "custom settings under DLSS-RR", rrAvailable ? E::RasterOnly : E::NotApplicable, useRr,
+        [useRr](S& s) { useRr(s); s.pathTracer.denoiser.phiColor = 40.0f; s.pathTracer.denoiser.taa = false; }, true);
+    items.back().noiseTolerant = true;
 
     // --- raster-only controls: must not touch the path-traced image ---------------------------------
     add("raster only", "FXAA", E::RasterOnly, [](S& s) { s.fxaa = true; }, [](S& s) { s.fxaa = false; }, false, true);
@@ -166,7 +179,7 @@ void Application::ptAuditStep(int frame) {
         a.base.debugView = gfx::DebugView::Lit;
         a.base.pathTracer.denoiser.spatial = false; // reference accumulation: deterministic, comparable
         a.base.pathTracer.denoiser.temporal = false;
-        a.base.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom;
+        a.base.pathTracer.denoiser.backend = gfx::DenoiserBackend::Custom; // DLSS-RR has its own items
         a.base.pathTracer.deterministic = true;
         a.baseCamera = m_camera;
         // Overlays draw changing text (frame times) into the final image: off for the comparisons.
@@ -228,12 +241,13 @@ void Application::ptAuditStep(int frame) {
             double maxDiff = 0.0;
             for (size_t i = 0; ok && i < a.hdrA.rgb.size(); ++i) maxDiff = std::max(maxDiff, static_cast<double>(std::abs(a.hdrA.rgb[i] - a.hdrB.rgb[i])));
             changed = ok && maxDiff > 0.0;
-            // Noise-tolerant items count a change only below 50 dB.
+            // DLSS-RR is not bit-identical between two restarts (measured ~56 dB apart): its
+            // items count a change only below 50 dB, and "no effect" as at least 50 dB.
             if (ok && item.noiseTolerant) changed = m.psnr < 50.0;
             measured = !ok ? "comparison failed"
                        : maxDiff > 0.0 ? std::format("path-traced image changed (relMSE {:.3g}, PSNR {:.1f} dB){}", m.relMse, m.psnr,
-                                                     item.noiseTolerant ? (changed ? " - beyond the run-to-run noise (50 dB)"
-                                                                                   : " - within the run-to-run noise (>= 50 dB)")
+                                                     item.noiseTolerant ? (changed ? " - beyond the DLSS-RR run-to-run noise (50 dB)"
+                                                                                   : " - within the DLSS-RR run-to-run noise (>= 50 dB)")
                                                                         : "")
                                        : "path-traced image bit-identical";
         }
@@ -418,6 +432,85 @@ void Application::glassTestStep(int frame) {
           std::format("ground under the glass pane {:.3f}, under the opaque slab {:.3f} of full sun", underGlass / sun, underOpaque / sun));
     LOG_INFO("glass", "GLASS SUMMARY: {} checks failed", failures);
     m_glassFailures = failures;
+    m_window.requestClose();
+}
+
+
+// --history-test (hybrid stage 1): the raster G-buffer's temporal history must reset - motion
+// vectors zeroed for that frame, the reason logged - exactly on the events that break it, and
+// never otherwise. The camera pans throughout, so every frame has real motion. Events:
+// a path-traced frame, a camera cut, a window resize, a scene reload, and a Raster <-> Hybrid
+// switch (both rasterize: must NOT reset).
+void Application::historyTestStep(int frame) {
+    const auto observe = [&] {
+        const uint32_t resets = m_renderer->historyResets();
+        const uint64_t motion = m_renderer->motionResets();
+        // State left by the previous frame (rendered after the last call).
+        if (resets != m_historyResetCount) m_historyResets.emplace_back(frame - 1, m_renderer->lastHistoryReset());
+        if (motion != m_historyMotionResets && resets == m_historyResetCount)
+            m_historyResets.emplace_back(frame - 1, "(motion zeroed without a logged reset)");
+        m_historyResetCount = resets;
+        m_historyMotionResets = motion;
+    };
+    if (frame == 1) {
+        m_settings.renderMode = gfx::RenderMode::Hybrid;
+        m_options.cameraPanPerFrame = 0.002f;
+        m_historyResetCount = m_renderer->historyResets();
+        m_historyMotionResets = m_renderer->motionResets();
+        return;
+    }
+    observe();
+    switch (frame) {
+    case 40: m_settings.renderMode = gfx::RenderMode::PathTraced; break;
+    case 41:
+        m_settings.renderMode = gfx::RenderMode::Hybrid;
+        m_historyEvents.push_back({41, "raster frames not consecutive"});
+        break;
+    case 80:
+        m_camera.position += glm::vec3(30.0f, 0.0f, 0.0f);
+        m_historyEvents.push_back({80, "camera cut"});
+        break;
+    case 120:
+        m_window.setSize(1280, 720);
+        m_historyEvents.push_back({120, "resolution changed"});
+        break;
+    case 200: {
+        const camera::FreeCamera keep = m_camera;
+        if (!switchScene(m_scenePath)) ++m_historyFailures;
+        m_camera = keep;
+        m_historyEvents.push_back({200, "scene changed"});
+        break;
+    }
+    case 260: m_settings.renderMode = gfx::RenderMode::Raster; m_historyEvents.push_back({260, ""}); break;
+    case 280: m_settings.renderMode = gfx::RenderMode::Hybrid; m_historyEvents.push_back({280, ""}); break;
+    default: break;
+    }
+    if (frame != 320) return;
+    // Every expected reset must appear within a few frames of its event (a resize takes effect when
+    // the swapchain is recreated, a scene reload may take a frame); every observed reset must
+    // belong to an event (start-up resets before frame 2 excepted).
+    std::vector<bool> used(m_historyResets.size(), false);
+    for (const HistoryEvent& e : m_historyEvents) {
+        bool found = false;
+        for (size_t i = 0; i < m_historyResets.size(); ++i) {
+            const auto& [f, reason] = m_historyResets[i];
+            if (f >= e.frame && f <= e.frame + 8 && reason == e.expect) {
+                found = true;
+                used[i] = true;
+            }
+        }
+        const bool ok = e.expect.empty() ? true : found;
+        LOG_INFO("history", "HISTORY TEST: event at frame {} expects {}: {}", e.frame,
+                 e.expect.empty() ? std::string("no reset") : "'" + e.expect + "'", ok ? "ok" : "MISSING");
+        if (!ok) ++m_historyFailures;
+    }
+    for (size_t i = 0; i < m_historyResets.size(); ++i) {
+        if (used[i] || m_historyResets[i].first < 2) continue;
+        LOG_INFO("history", "HISTORY TEST: unexpected reset at frame {}: '{}'", m_historyResets[i].first, m_historyResets[i].second);
+        ++m_historyFailures;
+    }
+    LOG_INFO("history", "HISTORY TEST: {} ({} resets observed, {} motion-zeroed frames)",
+             m_historyFailures == 0 ? "PASS" : "FAIL", m_historyResets.size(), m_renderer->motionResets());
     m_window.requestClose();
 }
 

@@ -18,6 +18,7 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -51,6 +52,34 @@ struct GpuLightingFeedback {
     float sceneLogLuminance = -1.0f;
 };
 
+// One cloud layer as the renderer draws it (shaders: CloudLayerData in weather_common.glsl). Layers are
+// sorted by altitude and never overlap. Built from WeatherParams by WeatherSystem: the primary layer (the
+// cloud* parameters), the mid-level layer (mid*) and the cirrus ice layer (cirrus*).
+struct CloudLayerDesc {
+    float base = 0.0f, top = 0.0f;   // m
+    float coverage = 0.0f;           // 0..1
+    float extinction = 0.0f;         // 1/m at density 1 (density multiplier applied)
+    float type = 0.0f, convection = 0.0f, erosion = 0.5f, anvil = 0.0f;
+    glm::vec2 offset{0.0f};          // wind drift of this layer's air mass (m)
+    float evolution = 0.0f;
+    float scale = 1.0f;              // horizontal size of the cells / bands
+    glm::vec2 bandAxis{0.0f, 1.0f};  // world XZ direction the bands run along (unit)
+    float stretch = 1.0f;            // elongation along bandAxis
+    float undulation = 0.0f;         // m: depth of the base / top rolls
+    bool ice = false;
+    float shear = 0.0f;              // m of horizontal drift of a column's upper parts per m of height
+    glm::vec2 shearDirection{1.0f, 0.0f};
+    float dropletDiameter = 16.0f;   // um (phase function of water droplets)
+    float detailScale = 450.0f;      // m: period of the detail erosion noise
+};
+constexpr int kMaxCloudLayers = 4;   // shaders: kMaxCloudLayers
+constexpr float kCloudExtinction = 0.06f;  // 1/m in the core of a low water cloud at density 1 (LWC ~0.4 g/m^3, r_eff ~10 um)
+constexpr float kIceExtinction = 0.0012f;  // 1/m in a cirrus at density 1 (IWC ~0.02 g/m^3, r_eff ~30 um)
+
+// Horizontal wind (m/s, world XZ) at altitude h: the ground wind blending into the wind aloft (at 5 km)
+// with height, stronger still towards the tropopause.
+glm::vec2 windAtAltitude(const WeatherParams& p, float h);
+
 // Everything the GPU passes and the audio need for one frame.
 struct WeatherFrame {
     WeatherParams params;      // the blended state
@@ -62,7 +91,9 @@ struct WeatherFrame {
     glm::vec3 sunAtClouds{0.0f};     // sun irradiance at 3 km altitude (where cumulus faces are lit)
     glm::vec3 sunAboveClouds{0.0f};  // sun irradiance (normal incidence) at the top of the cloud layer
     glm::vec3 skyAboveClouds{0.0f};  // clear-sky irradiance falling onto the top of the cloud layer
-    glm::vec2 cloudOffset{0.0f};     // metres the cloud field has been carried by the wind
+    glm::vec2 cloudOffset{0.0f};     // metres the primary layer has been carried by the wind
+    std::array<CloudLayerDesc, kMaxCloudLayers> cloudLayers{}; // sorted by altitude
+    int cloudLayerCount = 0;
     float cloudEvolution = 0.0f;     // slowly increasing "time" that reshapes the clouds
     glm::vec2 windVector{0.0f};      // m/s at the ground, XZ
     float gust = 0.0f;               // current gust factor (0..1)
@@ -177,6 +208,7 @@ private:
     float m_timeFlow = 0.0f;
     double m_time = 0.0;
     glm::vec2 m_cloudOffset{0.0f};
+    std::array<glm::vec2, 3> m_layerOffsets{}; // primary, mid-level, cirrus
     float m_evolution = 0.0f;
     float m_gust = 0.0f, m_gustTarget = 0.0f;
     double m_nextGust = 0.0;

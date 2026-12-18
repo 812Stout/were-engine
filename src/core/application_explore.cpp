@@ -93,8 +93,9 @@ void Application::discoverScenes() {
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) m_sceneChoices.emplace_back(label, canonicalPath(path));
     };
-    add("Intel Sponza", SPZ_DEFAULT_SCENE);
-    const std::filesystem::path bistro = sourceDirectory().parent_path() / "Bistro_v5_2";
+    add("Fire demo", SPZ_DEFAULT_SCENE);
+    add("Intel Sponza", sourceDirectory() / "assets" / "scenes" / "main1_sponza" / "NewSponza_Main_glTF_003.gltf");
+    const std::filesystem::path bistro = sourceDirectory() / "assets" / "scenes" / "Bistro_v5_2";
     add("Bistro Exterior", bistro / "BistroExterior.fbx");
     add("Bistro Interior", bistro / "BistroInterior.fbx");
     add("Bistro Interior (wine)", bistro / "BistroInterior_Wine.fbx");
@@ -183,6 +184,7 @@ void Application::prepareSceneSystems() {
     m_weather.hydrology().clear();
     m_collision.build(*m_scene);
     prepareWeatherForScene();
+    loadSceneFires();
     m_sceneAudio.setWorldScale(m_worldScale);
     m_sceneAudio.setScene(*m_scene, &m_collision, audioConfigFile("_emitters.txt"), audioConfigFile("_surfaces.txt"),
                           audioConfigFile("_zones.txt"));

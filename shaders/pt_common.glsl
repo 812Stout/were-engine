@@ -39,8 +39,11 @@ const uint PT_FLAG_POWER_LIGHTS = 128u;   // pick point lights by estimated cont
 const uint PT_FLAG_RECONSTRUCT = 256u;    // write the denoiser's G-buffer and demodulated illumination
 const uint PT_FLAG_JITTER = 512u;         // sub-pixel jitter of camera rays
 const uint PT_FLAG_RIS = 1024u;           // resampled importance sampling of emissive triangles; bits 16-21: candidates
+const uint PT_FLAG_RR_GUIDES = 2048u;     // DLSS Ray Reconstruction: radiance + its guide buffers, Halton jitter
 const uint PT_FLAG_SPLIT = 4096u;         // reconstruction: separate specular signal (else everything is "diffuse")
-const uint PT_FLAG_HALTON = 8192u;        // reconstruction: Halton frame jitter
+const uint PT_FLAG_HALTON = 8192u;        // reconstruction: Halton frame jitter as for DLSS-RR
+const uint PT_FLAG_RR_CLAMP_COLOR = 4194304u;   // diagnostic (WERE_RR_SANITIZE bit 1): RR colour input <= fp16 max
+const uint PT_FLAG_RR_SKY_NORMAL = 8388608u;    // diagnostic (WERE_RR_SANITIZE bit 2): sky pixels get a unit normal
 const uint PT_FLAG_WEATHER = 16384u;      // weather sky / clouds / wet surfaces (set 4, weather_common.glsl)
 
 const uint PT_DEBUG_NONE = 0u;

@@ -1,0 +1,56 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// Spatial denoising after the temporal pass: a 5 x 5 a-trous kernel whose colour tolerance is the
+// local noise level, so flame edges stay sharp while the march's jitter noise goes. The result is
+// displayed only - it is not fed back, so it cannot blur over time.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "fire_common.glsl"
+#include "fire_screen.glsl"
+layout(set = FIRE_SET, binding = 23, rgba16f) uniform writeonly image2D filteredColorOut;
+layout(set = FIRE_SET, binding = 24, rgba16f) uniform writeonly image2D filteredInfoOut;
+layout(set = FIRE_SET, binding = 25) uniform sampler2D accumulatedColor;
+layout(set = FIRE_SET, binding = 26) uniform sampler2D accumulatedInfo;
+
+float tone(vec3 c) { float l = fireLuminance(c); return l / (1.0 + l); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(fire.rect.xy);
+    if (any(greaterThanEqual(pixel, ivec2(fire.rect.zw)))) return;
+    ivec2 lo = ivec2(fire.rect.xy), hi = ivec2(fire.rect.zw) - 1;
+    vec4 centre = texelFetch(accumulatedColor, pixel, 0), info = texelFetch(accumulatedInfo, pixel, 0);
+    if ((fire.counts.y & FIRE_FLAG_DENOISE) == 0u) {
+        imageStore(filteredColorOut, pixel, centre);
+        imageStore(filteredInfoOut, pixel, info);
+        return;
+    }
+    // Local noise: the deviation of this pixel from its 3 x 3 neighbourhood's median-like mean.
+    vec2 m1 = vec2(0.0), m2 = vec2(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec4 c = texelFetch(accumulatedColor, clamp(pixel + ivec2(x, y), lo, hi), 0);
+            vec2 k = vec2(tone(c.rgb), c.a);
+            m1 += k;
+            m2 += k * k;
+        }
+    m1 /= 9.0;
+    vec2 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec2(0.0))) + vec2(0.004, 0.004);
+    const float kernel[3] = float[3](0.375, 0.25, 0.0625);
+    vec4 sum = vec4(0.0);
+    float weights = 0.0, haze = 0.0, hazeWeights = 0.0, c0 = tone(centre.rgb);
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            ivec2 q = clamp(pixel + ivec2(x, y), lo, hi);
+            vec4 c = texelFetch(accumulatedColor, q, 0), i = texelFetch(accumulatedInfo, q, 0);
+            float k = kernel[abs(x)] * kernel[abs(y)];
+            // Surfaces at another depth cut the volume at another point.
+            float edge = exp(-abs(i.z - info.z) / (0.05 * min(i.z, info.z) + 1e-3));
+            float w = k * edge * exp(-abs(tone(c.rgb) - c0) / (1.2 * sigma.x) - abs(c.a - centre.a) / (1.2 * sigma.y));
+            sum += w * c;
+            weights += w;
+            haze += k * edge * i.x;
+            hazeWeights += k * edge;
+        }
+    imageStore(filteredColorOut, pixel, weights > 1e-6 ? sum / weights : centre);
+    imageStore(filteredInfoOut, pixel, vec4(hazeWeights > 1e-6 ? haze / hazeWeights : info.x, info.yzw));
+}

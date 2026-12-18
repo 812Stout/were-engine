@@ -1,10 +1,15 @@
-// Sky integration along a view ray: air in front of the clouds, the cloud layer (clouds + air),
-// and the air behind it, in that order, with one running transmittance - so clouds are seen
+// Sky integration along a view ray (rebuilt 2026-12-02 for multiple cloud layers): the air in front of
+// the clouds, every cloud layer the ray crosses (clouds + the air inside the layer), the air between
+// layers, and the clear air behind the top layer, with one running transmittance - clouds are seen
 // through the haze in front of them (aerial perspective) and hide the sky behind them.
 //
-// Crepuscular rays: air samples below the cloud deck look up the cloud shadow map (optical depth
-// of the cloud layer along the sun direction): the haze is lit only where sunlight passes
-// between clouds, so shafts appear exactly where the clouds leave gaps - no screen-space effect.
+// The clear air behind the top layer (from its exit to space) depends only on the view direction, so it
+// comes from the sky-view LUT (atmo_skyview.comp) unless the reference quality is selected, in which case
+// it is integrated explicitly like everything else.
+//
+// Crepuscular rays: air samples below / between the layers look up the cloud shadow map (optical depth of
+// the layers above a point along the key light): the haze is lit only where sunlight passes between
+// clouds, so shafts appear exactly where the clouds leave gaps - no screen-space effect.
 
 #ifndef SKY_COMMON_GLSL
 #define SKY_COMMON_GLSL
@@ -12,111 +17,82 @@
 #include "weather_common.glsl"
 #include "clouds.glsl"
 
-// Mip level for the Milky Way map (the caller sets it: 0 for the camera's sky view, ~1 for the cube).
+// Mip level for the Milky Way map (the caller sets it: 0 for the camera's sky view, ~1.5 for the cube).
 float gSkyBackgroundLod = 0.0;
-// The camera's sky view needs the cloud transmittance of the whole view ray (SkyResult.cloudTransmittance):
-// the composite dims the Sun disc (~3e5 x the sky's radiance), the Moon and the stars by it. The lit march
-// stops once the ray is 99.7 % opaque (the rest of its radiance is negligible), which left the transmittance
-// at ~0.003 - enough for the Sun to shine through a rain deck of optical depth 56 as a white dot
-// (RENDERING_REGRESSION_RECOVERY.md, S1). With this flag the march continues density-only (coarse steps, no
-// lighting, base shape) until the cloud transmittance is below 1e-7 or the ray leaves the layer. The cube
-// (lighting only) does not need it.
+// The camera's sky view needs the cloud transmittance of the whole view ray (the composite dims the Sun
+// disc, the Moon and the stars by it): past the lit march's cut-off the march continues density-only.
 bool gExactCloudTransmittance = false;
 
-// Cloud shadow map: optical depth through the cloud layer above a point, along the KEY light (the Sun
-// by day, the Moon by night). Covers weather.shadowMap.z metres around weather.shadowMap.xy (cloud space).
-float cloudShadowDepthAt(vec2 q) {
+// Cloud shadow map (cloud_shadow.comp): channel k = optical depth along the KEY light through the layers
+// k and above, for the light ray through each point of the lowest layer's base plane; weather.shadowMap.z
+// metres around weather.shadowMap.xy (world ground frame). Beyond the map: the statistical value.
+vec4 statisticalShadowDepths(vec3 L) {
+    vec4 s = vec4(0.0);
+    float acc = 0.0;
+    int n = cloudLayerCount();
+    for (int j = kMaxCloudLayers - 1; j >= 0; --j) {
+        if (j < n) {
+            acc += -log(max(layerPathTransmittance(j, vec3(0.0, kPlanetRadius + layerBase(j) + 1.0, 0.0), L), 1e-6));
+        }
+        s[j] = acc;
+    }
+    return s;
+}
+vec4 cloudShadowDepthsAt(vec2 q, vec3 L) {
     vec2 uv = (q - weather.shadowMap.xy) / weather.shadowMap.z + 0.5;
-    // Beyond the map: the average optical depth of the sky (keeps distant haze plausible). The
-    // outer quarter of the map fades into it - a hard edge would draw straight bright bands
-    // (false shafts) into the haze.
-    float average = -log(max(regionalLightVisibility(keyLight()), 1e-6));
     float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;
-    if (edge >= 1.0) return average;
-    return mix(textureLod(cloudShadowMap, uv, 0.0).r, average, smoothstep(0.75, 1.0, edge));
+    if (edge < 0.75) return textureLod(cloudShadowMap, uv, 0.0);
+    // The outer quarter fades into the statistical value (a hard edge draws false shafts).
+    vec4 statistical = statisticalShadowDepths(L);
+    if (edge >= 1.0) return statistical;
+    return mix(textureLod(cloudShadowMap, uv, 0.0), statistical, smoothstep(0.75, 1.0, edge));
 }
 
-// Visibility of light i (0 Sun, 1 Moon) through the clouds at a planet-frame point (1 above the
-// deck). The key light uses the cloud shadow map (local cloud shadows, crepuscular rays); the other
-// light the statistical regional value (it is the weaker one by definition).
-float cloudLightVisibility(vec3 p, int light);
+// Visibility of light i (0 Sun, 1 Moon) through the clouds at a planet-frame point (1 above all layers).
+// The key light uses the cloud shadow map (local shadows, crepuscular rays); the other light the
+// statistical value of the layers above.
+float cloudLightVisibility(vec3 p, int light) {
+    int n = cloudLayerCount();
+    if (n == 0) return 1.0;
+    float h = cloudAltitude(p);
+    if (h >= weather.cloudLayer.y) return 1.0;
+    vec3 L = celestialDirection(light);
+    if (light != keyLight() || (weather.flags.x & WEATHER_FLAG_SHADOW_MAP) == 0u) return otherLayersTransmittance(p, L, -1);
+    // The first layer whose top is above the point.
+    int k = 0;
+    for (int j = 0; j < kMaxCloudLayers; ++j) {
+        if (j >= n) break;
+        k = j;
+        if (layerTop(j) > h) break;
+    }
+    float sunY = max(L.y, 0.03);
+    vec2 q = worldGround(p) + L.xz / sunY * (weather.cloudLayer.x - h);
+    vec4 depths = cloudShadowDepthsAt(q, L);
+    float upper = k + 1 < n ? depths[min(k + 1, 3)] : 0.0;
+    float depth = depths[k];
+    // Inside layer k only part of its column lies above the point.
+    if (h > layerBase(k)) depth = upper + (depth - upper) * wSaturate((layerTop(k) - h) / max(layerTop(k) - layerBase(k), 1.0));
+    return exp(-max(depth, 0.0));
+}
 float cloudSunVisibility(vec3 p) { return cloudLightVisibility(p, 0); }
 float cloudKeyVisibility(vec3 p) { return cloudLightVisibility(p, keyLight()); }
-float cloudLightVisibility(vec3 p, int light) {
-    float h = cloudAltitude(p);
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
-    if (h >= top) return 1.0;
-    if (light != keyLight()) return h > base ? cloudFarLightTransmittance(h, light) : regionalLightVisibility(light);
-    if ((weather.flags.x & WEATHER_FLAG_SHADOW_MAP) == 0u) return 1.0;
-    vec3 L = celestialDirection(light);
-    float sunY = max(L.y, 0.03);
-    // Project along the sun onto the cloud base (the map stores, per base point, the optical depth
-    // along the sun ray that starts there). Below the base: up towards the sun; inside the layer:
-    // back down to the base point whose sun ray passes through p. The first version looked up
-    // points inside the layer at their own column - so a gap in the map lit a VERTICAL column of
-    // air up to the layer top (up to 8-12 km tall): the bright, narrow "waterfall" streaks between
-    // clouds. Shafts follow the sun direction now.
-    vec2 q = cloudSpace(p) + L.xz / sunY * (base - h);
-    float depth = cloudShadowDepthAt(q);
-    // Inside the layer only part of the column is above the point.
-    if (h > base) depth *= wSaturate((top - h) / (top - base));
-    return exp(-depth);
-}
-
-// Statistical cloud medium for the part of a view ray that crosses the cloud layer beyond the
-// explicitly ray-marched clouds (beyond the weather map window / the march budget: the last
-// fraction of a degree above the horizon, 60-200 km away). Atomic mix of the measured area-mean
-// extinction per altitude (at these path lengths broken clouds overlap into a wall anyway); the
-// source is the layer's mean cloud radiance: the sunlit share of the cloud surface (beam
-// transmittance of the far field x 1/2 for the faces turned away) with the octave phase sum, plus
-// the diffuse light of cloudAmbient(). Without it the explicit clouds ended at the window and a
-// clear band of sky - sunlit at dawn - opened along the horizon under any deck.
-void integrateCloudFarField(vec3 o, vec3 d, float t0, float t1, float jitter, float nu, vec3 hazeAmbient,
-                            inout vec3 radiance, inout vec3 transmittance, inout float cloudT) {
-    if (t1 <= t0 || !cloudStatsValid()) return;
-    const int kSteps = 6;
-    float dt = (t1 - t0) / float(kSteps);
-    float octaves = cloudOctaves(nu, 0.0);
-    bool moonOn = moonLightActive();
-    float moonOctaves = moonOn ? cloudOctaves(dot(d, weather.moonDirection.xyz), 0.0) : 0.0;
-    for (int i = 0; i < kSteps; ++i) {
-        vec3 p = o + d * (t0 + (float(i) + jitter) * dt);
-        float h = cloudAltitude(p);
-        AirSample air = airAt(h);
-        vec4 stats = cloudLayerStats(h);
-        float sigma = stats.w;
-        CloudSample c;
-        c.density = stats.z / max(weather.cloudMisc.y, 1e-6);
-        c.hf = 0.5;
-        c.above = 0.0;
-        c.below = 0.0;
-        vec3 cloudL = celestialLightAt(p, 0) * (0.5 * octaves * cloudFarLightTransmittance(h, 0)) + cloudAmbient(h, c);
-        if (moonOn) cloudL += celestialLightAt(p, 1) * (0.5 * moonOctaves * cloudFarLightTransmittance(h, 1));
-        vec3 S = sigma * 0.99 * cloudL + airInscatterAll(air, p, d, 0.0, 0.0, hazeAmbient);
-        vec3 extinction = air.extinction + vec3(sigma);
-        vec3 Tstep = exp(-extinction * dt);
-        radiance += transmittance * (S - S * Tstep) / max(extinction, vec3(1e-9));
-        transmittance *= Tstep;
-        cloudT *= exp(-sigma * dt);
-    }
-}
 
 struct SkyResult {
     vec3 radiance;
-    float cloudTransmittance; // luminance transmittance of the cloud layer along the ray
+    float cloudTransmittance; // luminance transmittance of the cloud layers along the ray
     vec3 transmittance;       // total
     float cloudDistance;      // metres to the first significant cloud density (for reprojection), 0 = none
     int marchSteps;           // cloud march iterations taken (diagnostics)
 };
 
-// Integrates the air between t0 and t1 along o + d t with 'steps' jittered samples.
-void integrateAir(vec3 o, vec3 d, float t0, float t1, int steps, float jitter, float nu, vec3 ambient,
-                  inout vec3 radiance, inout vec3 transmittance) {
-    if (t1 <= t0) return;
+// Integrates the air between t0 and t1 along o + d t with 'steps' jittered samples (quadratic spacing:
+// more samples near the start - dense low air, nearby shafts).
+void integrateAir(vec3 o, vec3 d, float t0, float t1, int steps, float jitter, inout vec3 radiance, inout vec3 transmittance) {
+    if (t1 <= t0 || steps <= 0) return;
     float len = t1 - t0;
     float prev = t0;
+    bool moonOn = moonLightActive();
     for (int i = 0; i < steps; ++i) {
-        // Quadratic distribution: more samples near the start (dense low air, nearby shafts).
         float f = (float(i) + jitter) / float(steps);
         float f1 = (float(i) + 1.0) / float(steps);
         float t = t0 + len * f * f;
@@ -124,18 +100,77 @@ void integrateAir(vec3 o, vec3 d, float t0, float t1, int steps, float jitter, f
         float dt = tEnd - prev;
         prev = tEnd;
         vec3 p = o + d * t;
-        float h = length(p) - kPlanetRadius;
-        AirSample a = airAt(h);
-        vec3 S = airInscatterAll(a, p, d, cloudLightVisibility(p, 0), moonLightActive() ? cloudLightVisibility(p, 1) : 0.0, ambient);
+        AirSample a = airAt(length(p) - kPlanetRadius);
+        vec3 S = airInscatterAll(a, p, d, cloudLightVisibility(p, 0), moonOn ? cloudLightVisibility(p, 1) : 0.0);
         vec3 Tstep = exp(-a.extinction * dt);
-        vec3 Sint = (S - S * Tstep) / max(a.extinction, vec3(1e-9));
-        radiance += transmittance * Sint;
+        radiance += transmittance * (S - S * Tstep) / max(a.extinction, vec3(1e-12));
         transmittance *= Tstep;
     }
 }
 
+// Statistical cloud medium for the part of a layer crossing beyond the explicitly marched clouds (beyond
+// the weather map window / the march budget: the last fraction of a degree above the horizon, 60-200 km
+// away): the measured area-mean extinction per altitude, lit by the layer's mean cloud radiance.
+void integrateCloudFarField(int layer, vec3 o, vec3 d, float t0, float t1, float jitter,
+                            inout vec3 radiance, inout vec3 transmittance, inout float cloudT) {
+    if (t1 <= t0 || !cloudStatsValid()) return;
+    const int kSteps = 6;
+    float dt = (t1 - t0) / float(kSteps);
+    bool moonOn = moonLightActive();
+    for (int i = 0; i < kSteps; ++i) {
+        vec3 p = o + d * (t0 + (float(i) + jitter) * dt);
+        float h = cloudAltitude(p);
+        AirSample air = airAt(h);
+        vec4 stats = cloudLayerStats(layer, h);
+        float sigma = stats.w;
+        CloudSample c = emptyCloud();
+        c.sigma = stats.z;
+        c.hf = 0.5;
+        vec3 cloudL = cloudAmbient(layer, p, c, d);
+        for (int l = 0; l < 2; ++l) {
+            if (l == 1 && !moonOn) break;
+            vec3 L = celestialDirection(l);
+            // Half of the cloud surface faces the light; the far field and the other layers block it.
+            cloudL += celestialLightAt(p, l) * (0.5 * cloudOctaves(layer, dot(d, L), 0.0) * layerPathTransmittance(layer, p, L) *
+                                               otherLayersTransmittance(p, L, layer));
+        }
+        vec3 S = sigma * cloudL + airInscatterAll(air, p, d, 0.0, 0.0);
+        vec3 extinction = air.extinction + vec3(sigma);
+        vec3 Tstep = exp(-extinction * dt);
+        radiance += transmittance * (S - S * Tstep) / max(extinction, vec3(1e-12));
+        transmittance *= Tstep;
+        cloudT *= exp(-sigma * dt);
+    }
+}
+
+// Where the sky-view LUT's segment starts along d (atmo_skyview.comp uses the same definition): the exit
+// from the top cloud layer when the camera is below it and the ray goes up into the sky, else the camera.
+float skyViewLutStart(vec3 o, vec3 d) {
+    int n = cloudLayerCount();
+    float camH = length(o) - kPlanetRadius;
+    if (n == 0 || camH >= weather.cloudLayer.y) return 0.0;
+    if (raySphere(o, d, kPlanetRadius).x > 0.0) return 0.0;
+    return max(raySphere(o, d, kPlanetRadius + weather.cloudLayer.y).y, 0.0);
+}
+// Sky-view LUT texture coordinate of direction d (256 x 128): u = azimuth, v = elevation relative to the
+// camera's horizon with a square-root mapping that concentrates texels at the horizon (Hillaire 2020).
+vec2 skyViewUv(vec3 d, float camR) {
+    float horizon = -acos(clamp(kPlanetRadius / camR, -1.0, 1.0)); // elevation of the geometric horizon
+    float e = asin(clamp(d.y, -1.0, 1.0));
+    float v;
+    if (e >= horizon) v = 0.5 + 0.5 * sqrt(wSaturate((e - horizon) / (0.5 * W_PI - horizon)));
+    else v = 0.5 - 0.5 * sqrt(wSaturate((horizon - e) / (horizon + 0.5 * W_PI)));
+    float u = atan(d.x, d.z) / (2.0 * W_PI) + 0.5;
+    return vec2(u, 0.5 / 128.0 + v * (127.0 / 128.0));
+}
+
+struct CloudInterval {
+    float t0, t1;
+    int layer;
+};
+
 // Full sky along direction d (world / planet frame, +Y up) from the camera.
-// viewSteps: cloud march budget; lightSteps: cone samples towards the sun; airSteps per segment.
+// viewSteps: cloud march budget; lightSteps: cone samples towards the light; airSteps per air segment.
 SkyResult renderSky(vec3 d, int viewSteps, int lightSteps, int airSteps, float jitter) {
     SkyResult result;
     result.radiance = vec3(0.0);
@@ -143,167 +178,177 @@ SkyResult renderSky(vec3 d, int viewSteps, int lightSteps, int airSteps, float j
     result.cloudTransmittance = 1.0;
     result.cloudDistance = 0.0;
     result.marchSteps = 0;
-    // Diagnostic view: the haze alone (clouds cast their shadows into it but are not drawn).
     bool volumetricOnly = weather.flags.w == WEATHER_DEBUG_VOLUMETRIC;
 
     vec3 o = planetCamera();
-    float camH = length(o) - kPlanetRadius;
-    float nu = dot(d, weather.sunDirection.xyz);
-    // Higher-order scattering source of the haze: the rendered sky's average radiance.
-    vec3 hazeAmbient = skyAverageRadiance();
-
+    float camR = length(o);
+    float camH = camR - kPlanetRadius;
     vec2 atmo = raySphere(o, d, kAtmosphereTop);
     float tEnd = max(atmo.y, 0.0);
     vec2 ground = raySphere(o, d, kPlanetRadius);
     bool hitsGround = ground.x > 0.0;
     if (hitsGround) tEnd = ground.x;
 
-    // Cloud layer segment.
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
-    float tc0 = -1.0, tc1 = -1.0;
-    if (weather.cloudLayer.z > 0.001 || weather.cloudShape.w > 0.001) {
-        vec2 sb = raySphere(o, d, kPlanetRadius + base);
-        vec2 st = raySphere(o, d, kPlanetRadius + top);
-        if (camH < base) {
-            tc0 = sb.y;
-            tc1 = st.y;
-            if (hitsGround) tc0 = -1.0; // looking down below the deck
-        } else if (camH < top) {
-            tc0 = 0.0;
-            tc1 = sb.x > 0.0 ? sb.x : st.y;
-        } else {
-            tc0 = st.x;
-            tc1 = sb.x > 0.0 ? sb.x : st.y;
+    // --- the ray's intervals inside the cloud layers, sorted ----------------------------------------
+    CloudInterval intervals[8];
+    int count = 0;
+    int n = cloudLayerCount();
+    for (int j = 0; j < kMaxCloudLayers; ++j) {
+        if (j >= n) break;
+        float Rb = kPlanetRadius + layerBase(j), Rt = kPlanetRadius + layerTop(j);
+        vec2 sb = raySphere(o, d, Rb), st = raySphere(o, d, Rt);
+        if (camH < layerBase(j)) {
+            if (!hitsGround && sb.y > 0.0) intervals[count++] = CloudInterval(sb.y, st.y, j);
+        } else if (camH < layerTop(j)) {
+            intervals[count++] = CloudInterval(0.0, sb.x > 0.0 ? sb.x : st.y, j);
+        } else if (st.x > 0.0) {
+            intervals[count++] = CloudInterval(st.x, sb.x > 0.0 ? sb.x : st.y, j);
+            if (sb.x > 0.0 && !hitsGround && count < 8) intervals[count++] = CloudInterval(sb.y, st.y, j);
         }
     }
-    bool clouds = tc0 >= 0.0 && tc1 > tc0;
-    // Explicit ray marching covers the weather map window (the map fades out from 0.82 of its
-    // half-extent) and the march budget; the rest of the layer crossing is statistical.
-    float tLayerEnd = tc1;
-    if (clouds) {
-        float horizontal = length(d.xz);
-        float tWindow = horizontal > 1e-4 ? 0.8 * 0.5 * kWeatherMapExtent / horizontal : 1e9;
-        tc1 = min(tc1, min(tc0 + weather.cloudMisc.z, max(tWindow, tc0)));
+    for (int a = 1; a < 8; ++a) {
+        if (a >= count) break;
+        CloudInterval key = intervals[a];
+        int b = a - 1;
+        while (b >= 0 && intervals[b].t0 > key.t0) {
+            intervals[b + 1] = intervals[b];
+            --b;
+        }
+        intervals[b + 1] = key;
     }
 
-    // Air below / in front of the cloud deck. Crepuscular rays live in the first ~25 km (the cloud
-    // shadow map covers 40 km): that part gets its own, denser set of samples. The first version
-    // spread 10 samples over the whole segment - up to 140 km for a horizontal ray - so one
-    // sample's shadow-map lookup stood for kilometres of haze, and shafts broke into fragments
-    // with abrupt brightness steps (measured with weather_preview --reconstruct: the cloud-shadowed
-    // haze was the largest noise source of the golden-hour sky).
-    float tAir = clouds ? tc0 : tEnd;
-    float tNear = min(tAir, 25000.0);
-    integrateAir(o, d, 0.0, tNear, airSteps + airSteps / 2, jitter, nu, hazeAmbient, result.radiance, result.transmittance);
-    integrateAir(o, d, tNear, tAir, clouds ? airSteps / 2 : airSteps, jitter, nu, hazeAmbient, result.radiance, result.transmittance);
-    if (clouds) {
-        // --- clouds -----------------------------------------------------------------------
-        float sigmaScale = weather.cloudMisc.y;
-        // Step length from the distance (a pixel covers more cloud far away), not from the length of
-        // the layer crossing: billows are ~100-500 m, whatever the view angle. viewSteps scales the
-        // detail; the loop is bounded (GPU watchdog safety) and empty space is crossed in coarse
-        // steps without detail noise.
-        float stepScale = 72.0 / float(max(viewSteps, 8));
-        float t = tc0 + (40.0 * stepScale) * jitter;
-        float cloudT = 1.0;
+    bool useLut = (weather.flags.x & (WEATHER_FLAG_SKY_VIEW_LUT | WEATHER_FLAG_REFERENCE)) == WEATHER_FLAG_SKY_VIEW_LUT;
+    float lutStart = skyViewLutStart(o, d);
+    if (count > 0 && intervals[count - 1].t1 > lutStart + 1.0) useLut = false; // clouds behind the LUT's start
+
+    float t = 0.0;
+    float cloudT = 1.0;
+    int budget = viewSteps * 4;
+    float stepScale = 72.0 / float(max(viewSteps, 8));
+    bool stopped = false;
+    bool moonOn = moonLightActive();
+    for (int k = 0; k < 8; ++k) {
+        if (k >= count || stopped) break;
+        CloudInterval iv = intervals[k];
+        int layer = iv.layer;
+        float tc0 = max(iv.t0, t), tc1 = min(iv.t1, tEnd);
+        if (tc1 <= tc0) continue;
+        // Air in front of this layer. Crepuscular rays live in the first ~25 km: a denser sample set there.
+        float tNear = min(tc0, max(t, 25000.0));
+        if (t < tNear) integrateAir(o, d, t, tNear, k == 0 ? airSteps + airSteps / 2 : airSteps / 2, jitter, result.radiance, result.transmittance);
+        integrateAir(o, d, max(t, tNear), tc0, airSteps / 2, jitter, result.radiance, result.transmittance);
+        t = tc0;
+
+        // Explicit marching covers the weather map window and the march budget; the rest of the crossing
+        // is statistical.
+        float tLayerEnd = tc1;
+        float horizontal = length(d.xz);
+        float tWindow = horizontal > 1e-4 ? 0.8 * 0.5 * kWeatherMapExtent / horizontal : 1e9;
+        float tMarchEnd = min(tc1, min(tc0 + weather.cloudMisc.z, max(tWindow, tc0)));
+        float tc = tc0 + (40.0 * stepScale) * jitter;
         int emptyRun = 0;
-        bool opaque = false; // past the lit march's cut-off: density only (gExactCloudTransmittance)
-        for (int i = 0; i < viewSteps * 4 && t < tc1; ++i) {
+        gSlowCache = true;
+        gSlowAge = 0;
+        bool opaque = false;
+        for (int i = 0; i < 1024; ++i) {
+            if (budget <= 0 || tc >= tMarchEnd) break;
+            --budget;
+            ++result.marchSteps;
             if (opaque) {
-                float dsCoarse = (40.0 + t * 0.0025) * stepScale * 4.0;
-                float sigmaC = cloudDensity(o + d * (t + dsCoarse * 0.5), 1).density * sigmaScale;
+                float dsCoarse = (40.0 + tc * 0.0025) * stepScale * 4.0;
+                float sigmaC = cloudDensity(o + d * (tc + dsCoarse * 0.5), layer, 1).sigma;
                 cloudT *= exp(-sigmaC * dsCoarse);
                 result.transmittance *= exp(-sigmaC * dsCoarse);
-                t += dsCoarse;
-                result.marchSteps = i + 1;
+                tc += dsCoarse;
                 if (cloudT < 1e-7) { cloudT = 0.0; break; }
                 continue;
             }
-            float fine = (40.0 + t * 0.0025) * stepScale;
+            float fine = (40.0 + tc * 0.0025) * stepScale;
             float ds = fine * (emptyRun > 2 ? 4.0 : 1.0);
-            vec3 p = o + d * (t + ds * 0.5);
-            CloudSample c = cloudDensity(p, emptyRun > 2 ? 1 : 0);
-            result.marchSteps = i + 1;
-            float h = length(p) - kPlanetRadius;
-            AirSample a = airAt(h);
+            vec3 p = o + d * (tc + ds * 0.5);
+            CloudSample c = cloudDensity(p, layer, emptyRun > 2 ? 1 : 0);
+            AirSample a = airAt(cloudAltitude(p));
             vec3 extinction = a.extinction;
             vec3 S = vec3(0.0);
-            bool inCloud = c.density > 0.0;
+            bool inCloud = c.sigma > 0.0;
             if (inCloud && volumetricOnly) {
-                c.density = 0.0; // keep the coarse stepping and the shadowed haze, drop the cloud itself
+                c.sigma = 0.0;
                 emptyRun = 0;
             }
-            if (c.density > 0.0) {
+            if (c.sigma > 0.0) {
                 if (emptyRun > 2) {
-                    // Coarse probe found cloud: step back to the start of the coarse step and resume
-                    // at full resolution. At least 7 empty fine steps (more than the 4 stepped back)
-                    // must follow before coarse stepping resumes, so the march always progresses
-                    // even where the eroded density is zero but the coarse one is not.
-                    t = max(tc0, t - ds);
+                    // A coarse probe found cloud: step back and resume at full resolution (at least 7 fine
+                    // steps follow before coarse stepping resumes, so the march always progresses).
+                    tc = max(tc0, tc - ds);
                     emptyRun = -4;
                     continue;
                 }
-                emptyRun = min(emptyRun, 0); // inside cloud: stay at full resolution
-                float sigma = c.density * sigmaScale;
-                extinction += vec3(sigma);
-                // Albedo ~0.99: almost all extinction is scattering.
-                S += sigma * 0.99 * cloudScattering(p, c, d, lightSteps);
-                if (result.cloudDistance == 0.0) result.cloudDistance = t;
-                cloudT *= exp(-sigma * ds);
+                emptyRun = min(emptyRun, 0);
+                extinction += vec3(c.sigma);
+                // Adaptive light march: samples seen through < 30 % transmittance contribute little - a shorter
+                // cone (the statistical far field covers the rest of the path).
+                float seen = max(result.transmittance.r, max(result.transmittance.g, result.transmittance.b));
+                int steps = seen > 0.3 ? lightSteps : max(lightSteps - 2, 3);
+                S += c.sigma * 0.999 * cloudScattering(p, layer, c, d, steps); // albedo of water / ice ~0.999
+                gSlowAge = (gSlowAge + 1) % kSlowPeriod;
+                if (result.cloudDistance == 0.0) result.cloudDistance = tc;
+                cloudT *= exp(-c.sigma * ds);
             } else {
                 emptyRun++;
             }
-            S += inCloud ? airInscatterAll(a, p, d, 0.0, 0.0, hazeAmbient)
-                         : airInscatterAll(a, p, d, cloudLightVisibility(p, 0), moonLightActive() ? cloudLightVisibility(p, 1) : 0.0, hazeAmbient);
+            S += inCloud ? airInscatterAll(a, p, d, 0.0, 0.0)
+                         : airInscatterAll(a, p, d, cloudLightVisibility(p, 0), moonOn ? cloudLightVisibility(p, 1) : 0.0);
             vec3 Tstep = exp(-extinction * ds);
-            vec3 Sint = (S - S * Tstep) / max(extinction, vec3(1e-9));
-            result.radiance += result.transmittance * Sint;
+            result.radiance += result.transmittance * (S - S * Tstep) / max(extinction, vec3(1e-12));
             result.transmittance *= Tstep;
-            t += ds;
+            tc += ds;
             if (max(result.transmittance.r, max(result.transmittance.g, result.transmittance.b)) < 0.003) {
-                if (!gExactCloudTransmittance || cloudT < 1e-7) break;
+                if (!gExactCloudTransmittance || cloudT < 1e-7) {
+                    stopped = true;
+                    break;
+                }
                 opaque = true;
             }
         }
-        bool marchedThrough = t >= tc1;
-        if (marchedThrough && !volumetricOnly)
-            integrateCloudFarField(o, d, tc1, tLayerEnd, jitter, nu, hazeAmbient, result.radiance, result.transmittance, cloudT);
-        result.cloudTransmittance = cloudT;
-
-        if (max(result.transmittance.r, max(result.transmittance.g, result.transmittance.b)) >= 0.003)
-            integrateAir(o, d, marchedThrough ? tLayerEnd : tc1, tEnd, airSteps, jitter, nu, hazeAmbient, result.radiance, result.transmittance);
+        gSlowCache = false;
+        if (stopped) break;
+        // The rest of the crossing - beyond the window / march distance, or after the budget ran out (long grazing
+        // rays inside a thin layer seen from near its altitude) - is the layer's statistical medium. (Treating a
+        // budget-exhausted remainder as clear air drew hard, block-shaped steps along the horizon.)
+        if (tc < tLayerEnd && !opaque && !volumetricOnly)
+            integrateCloudFarField(layer, o, d, tc, tLayerEnd, jitter, result.radiance, result.transmittance, cloudT);
+        else if (tc < tLayerEnd && !opaque)
+            integrateAir(o, d, tc, tLayerEnd, 2, jitter, result.radiance, result.transmittance);
+        t = tLayerEnd;
     }
+    result.cloudTransmittance = cloudT;
 
-    // Thin cirrus at ~9 km: a textured, sunlit veil (single scattering, forward-peaked ice).
-    if (weather.cloudMisc.x > 0.001 && !hitsGround && !volumetricOnly) {
-        vec2 sc = raySphere(o, d, kPlanetRadius + 9000.0);
-        if (sc.y > 0.0) {
-            vec3 p = o + d * sc.y;
-            vec2 q = cloudSpace(p) * 0.6 + vec2(weather.cloudMotion.z * 40.0, 0.0);
-            vec4 n = textureLod(shapeNoise, vec3(q / 26000.0, 0.31), 0.0);
-            float streak = textureLod(detailNoise, vec3(q.x / 9000.0, q.y / 2600.0, 0.6), 0.0).r;
-            float cover = wSaturate(wRemap(n.g * 0.7 + streak * 0.3, 1.0 - weather.cloudMisc.x, 1.0, 0.0, 1.0));
-            float opticalDepth = cover * 0.35;
-            // Ice crystals above everything: the Sun and the Moon (shadowed by the cloud layer below only
-            // when the light is low enough for the beam to cross it) and the sky light from above.
-            float nuMoon = dot(d, weather.moonDirection.xyz);
-            vec3 L = celestialLightAt(p, 0) * (0.5 * phaseHg(nu, 0.7) + 0.5 * phaseHg(nu, 0.1)) * cloudFarLightTransmittance(9000.0, 0) +
-                     (weather.skyAboveClouds.rgb + weather.moonSkyAboveClouds.rgb) * (0.5 / W_PI);
-            if (moonLightActive())
-                L += celestialLightAt(p, 1) * (0.5 * phaseHg(nuMoon, 0.7) + 0.5 * phaseHg(nuMoon, 0.1)) * cloudFarLightTransmittance(9000.0, 1);
-            float Tc = exp(-opticalDepth);
-            result.radiance += result.transmittance * L * (1.0 - Tc);
-            result.transmittance *= Tc;
-            result.cloudTransmittance *= Tc;
+    bool visible = max(result.transmittance.r, max(result.transmittance.g, result.transmittance.b)) >= 0.003;
+    if (visible && !stopped) {
+        if (useLut && t <= lutStart + 1.0) {
+            // Air between the last layer and the LUT's start (0 when the last layer was the top one).
+            if (lutStart > t) integrateAir(o, d, t, lutStart, airSteps / 2, jitter, result.radiance, result.transmittance);
+            result.radiance += result.transmittance * textureLod(skyViewLut, skyViewUv(d, camR), 0.0).rgb;
+            // Transmittance of the LUT's segment (for the background): ratio of the band transmittances.
+            vec3 pStart = o + d * lutStart;
+            float rS = length(pStart);
+            vec3 tToSpace = hitsGround ? vec3(0.0) : transmittanceToSpace(rS, dot(pStart / rS, d));
+            result.transmittance *= tToSpace;
+        } else {
+            integrateAir(o, d, t, tEnd, airSteps + (count == 0 ? airSteps : 0), jitter, result.radiance, result.transmittance);
         }
+    } else if (stopped) {
+        result.transmittance = vec3(0.0);
     }
 
-    // The ground below the horizon (cube map / lighting only: the camera view has geometry there),
-    // lit by the sun through the clouds and the measured sky light.
-    if (hitsGround) result.radiance += result.transmittance * (weather.mieAbsorption.w / W_PI) * groundIrradianceTotal();
-    // Beyond the atmosphere (sky directions): airglow and the Milky Way / diffuse starlight, through
-    // everything in front of them - air, haze, precipitation, clouds (result.transmittance). Catalogue
-    // stars and the Moon are drawn by the composite (points / an analytic disc).
+    // The ground below the horizon (cube map / lighting only: the camera view has geometry there), lit by
+    // the sun through the clouds and the measured sky light.
+    if (hitsGround) {
+        vec3 pg = o + d * ground.x;
+        result.radiance += result.transmittance * (weather.ozoneAbsorption.w / W_PI) *
+                           (weather.groundIrradiance.rgb * (max(weather.sunDirection.y, 0.0) * cloudLightVisibility(pg, 0)) + skyIrradianceDown());
+    }
+    // Beyond the atmosphere: airglow and the Milky Way / diffuse starlight, through everything in front.
     else if (weather.flags.w != WEATHER_DEBUG_SKYGLOW) {
         vec3 background = milkyWayRadiance(d, gSkyBackgroundLod);
         if (weather.flags.w == WEATHER_DEBUG_MILKY_WAY) result.radiance = vec3(0.0);

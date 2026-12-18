@@ -38,7 +38,7 @@ struct AppOptions {
     bool useTextureCache = true;
     bool validation = SPZ_DEV_BUILD != 0;
     bool validationSync = false;        // --validation-sync: synchronization validation (implies --validation)
-    bool gpuDiagnostics = false;        // opt-in frame trace and finer GPU markers; no rendering changes
+    bool gpuDiagnostics = false;        // opt-in frame/NGX trace and finer GPU markers; no rendering changes
     bool validationGpuAssisted = false; // --validation-gpu: GPU-assisted validation (implies --validation)
     int gpuIndex = -1;
     int cameraIndex = -1;                  // glTF camera to start from, -1 = default view
@@ -108,11 +108,22 @@ struct AppOptions {
     float weatherTime = -1.0f;               // --weather-time <hours>: time of day (sun from the clock)
     bool weatherFreeze = false;              // --weather-freeze: no weather animation (reference renders)
     std::string weatherDebug;                // --weather-debug <view>: weather diagnostic view (gfx::weatherDebugViewName)
+    // Volumetric fire.
+    std::string fireSpec;                    // --fire <file.fire | preset | off>
+    std::filesystem::path fireVdb;           // --fire-vdb <file or folder>: play this sequence
+    bool fireVdbYUp = false;                 // --fire-vdb-y-up: the sequence is Y up (Houdini) instead of Z up (Blender)
+    std::optional<std::array<float, 3>> fireAt; // --fire-at x y z: position of the last of those emitters
+    std::string fireQuality;                 // --fire-quality <low|medium|high|ultra|cinematic>
+    bool fireFreeze = false;                 // --fire-freeze [n]: burn for n frames, then hold still (reference renders)
+    int fireWarmupFrames = 240;
+    std::filesystem::path fireBakeDirectory; // --fire-bake <folder>: write the simulation as a VDB sequence
+    std::string skyQuality;                  // --sky-quality <low|medium|high|ultra|reference>
     float fpsCap = -1.0f;                    // --fps-cap <fps>: CPU frame limiter (0 = off; default 240 without vsync)
     std::filesystem::path switchScenePath;   // --switch-scene: scene the exploration test switches to
     std::filesystem::path audioCapturePath;  // --audio-capture: mix offline in lockstep, write the result (WAV)
     bool ptAudit = false;                    // --pt-audit: every developer control against the path-traced image
     std::string lookAtMaterial;              // --look-at-material: start looking at an instance of this material
+    bool historyTest = false;                // --history-test: G-buffer history resets on scripted events
     bool glassTest = false;                  // --glass-test: measured transmission on assets/test_scenes/glass_test
     int lookAtMaterialIndex = 0;             // ... the n-th instance
     // Reproducible image-quality benchmark (Phase 6): a scripted camera path relative to the
@@ -138,6 +149,7 @@ public:
 
 private:
     void registerSettings();
+    void updateDustVolumes();
     bool settingsFileEnabled() const;
     void loadSettings();
     void saveSettings();
@@ -187,6 +199,14 @@ private:
     void uiParallax();
     void uiExploration();
     void uiWeather();
+    void uiFire();
+    // Volumetric fire (application_fire.cpp).
+    void initFire();
+    void loadSceneFires();
+    void updateFire(float dt);
+    void bakeFireFrame();
+    glm::vec3 fireSpawnPoint() const;
+    std::filesystem::path fireConfigFile() const;
     // Weather (application_weather.cpp).
     void initWeather();
     void prepareWeatherForScene();
@@ -218,6 +238,7 @@ private:
     void buildAuditItems();
     void ptAuditStep(int frame);
     void glassTestStep(int frame);
+    void historyTestStep(int frame);
     bool loadQualityPath(const std::filesystem::path& path);
     void qualityBenchStep(int frame);
     void qualityBenchAfterFrame(int frame);
@@ -271,6 +292,7 @@ private:
     WindowStateTracker m_windowState;
     void processWindowEvents();
     int m_selfTestLastFrame = -1;
+    uint64_t m_selfTestVolumetricBytes = 0;
     VkDescriptorSet m_brdfLutTexture = VK_NULL_HANDLE; // ImGui handle, when generated
     int m_uiTabRequest = -1;                           // self-test: select a developer UI tab
 
@@ -336,6 +358,9 @@ private:
         double gpuMs = 0.0;
         uint32_t gpuFrames = 0;
         std::map<std::string, std::pair<double, uint32_t>> passes; // name -> (sum ms, samples)
+        std::vector<float> frameSamples; // per-frame CPU frame time (ms), for percentiles and 1 % lows
+        std::vector<float> gpuSamples;   // per-frame GPU time (ms)
+        std::vector<std::vector<std::pair<std::string, float>>> gpuPassSamples; // per-frame pass times, aligned with gpuSamples
     } m_bench;
 
     float m_titleTimer = 0.0f;
@@ -355,6 +380,22 @@ private:
     std::optional<explore::ControllerInput> m_scriptedInput; // exploration test drives the controller
     audio::AudioEngine m_audioEngine;
     audio::EnvironmentAudio m_sceneAudio;
+    // --- volumetric fire -----------------------------------------------------------------------
+    std::vector<fire::FireEmitter> m_fireEmitters;
+    bool m_firePaused = false;
+    bool m_fireShowBoxes = false;
+    bool m_fireNeedsPlacing = false;
+    uint32_t m_fireResetCounter = 0;
+    int m_fireFreezeWarmup = 0;
+    int m_fireBakeSkip = 0;
+    int m_fireBakeFrame = 0;
+    int m_uiFireEmitter = 0;
+    uint32_t m_uiFireResolution = 128;
+    glm::vec3 m_uiFireSize{0.0f};
+    uint32_t m_uiFirePathId = 0;
+    char m_uiFirePath[512] = "";
+    std::string m_fireStatus;
+
     // --- weather (Phase 7) ---------------------------------------------------------------------
     weather::WeatherSystem m_weather;           // owns the hydrology worker thread
     audio::WeatherAudio m_weatherAudio;         // after the audio engine: destroyed first
@@ -407,7 +448,7 @@ private:
         bool reconstruct = false;
         bool ldr = false;
         bool moveCamera = false;
-        bool noiseTolerant = false; // compared against run-to-run noise, not bit identity
+        bool noiseTolerant = false; // DLSS-RR items: compared against its run-to-run noise, not bit identity
     };
     struct PtAudit {
         bool started = false, done = false, capturing = false, cameraMove = false, materialSaved = false;
@@ -424,6 +465,12 @@ private:
         scene::Material savedMaterial;
     } m_audit;
     bool m_glassDone = false;
+    struct HistoryEvent { int frame; std::string expect; }; // expect: reset reason, or "" = no reset
+    std::vector<HistoryEvent> m_historyEvents;
+    std::vector<std::pair<int, std::string>> m_historyResets; // observed: frame, reason
+    uint32_t m_historyResetCount = 0;
+    uint64_t m_historyMotionResets = 0;
+    int m_historyFailures = 0;
     int m_glassPhase = 0;
     int m_glassStart = 0;
     dbg::HdrImage m_glassWith;

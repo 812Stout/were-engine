@@ -1,0 +1,42 @@
+#version 460
+// Hi-Z: min/max device-depth pyramid (raster_gbuffer.h). Level 0 copies the depth buffer
+// (min = max = depth); every further level reduces 2x2 texels of the level above, plus the extra
+// row / column when that level has an odd size, so no texel of the full-resolution depth is ever
+// skipped (conservative bounds for hierarchical ray marching and occlusion tests).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depthBuffer;
+layout(set = 0, binding = 1, rg32f) uniform readonly image2D srcLevel;
+layout(set = 0, binding = 2, rg32f) uniform writeonly image2D dstLevel;
+
+layout(push_constant) uniform Push {
+    ivec2 srcSize;
+    ivec2 dstSize;
+    uint fromDepth;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.dstSize))) return;
+    if (pc.fromDepth != 0u) {
+        float d = texelFetch(depthBuffer, p, 0).r;
+        imageStore(dstLevel, p, vec4(d, d, 0.0, 0.0));
+        return;
+    }
+    ivec2 base = p * 2;
+    // Odd source sizes: the last destination texel also covers the source's last row / column.
+    ivec2 extent = ivec2(2) + ivec2(p.x == pc.dstSize.x - 1 && (pc.srcSize.x & 1) != 0 ? 1 : 0,
+                                    p.y == pc.dstSize.y - 1 && (pc.srcSize.y & 1) != 0 ? 1 : 0);
+    float lo = 1.0;
+    float hi = 0.0;
+    for (int y = 0; y < extent.y; ++y) {
+        for (int x = 0; x < extent.x; ++x) {
+            ivec2 q = min(base + ivec2(x, y), pc.srcSize - 1);
+            vec2 v = imageLoad(srcLevel, q).rg;
+            lo = min(lo, v.r);
+            hi = max(hi, v.g);
+        }
+    }
+    imageStore(dstLevel, p, vec4(lo, hi, 0.0, 0.0));
+}

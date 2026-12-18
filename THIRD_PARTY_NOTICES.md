@@ -9,6 +9,7 @@ below keep their own licences.
 | Component | Location | Licence |
 |---|---|---|
 | Dear ImGui Vulkan backend (unmodified) | `third_party/imgui_backends/` | MIT, Copyright (c) 2014-2026 Omar Cornut (`third_party/imgui_backends/LICENSE.txt`) |
+| NanoVDB (headers, unmodified) | `third_party/nanovdb/` | Copyright Contributors to the OpenVDB Project; Apache-2.0 (`third_party/nanovdb/LICENSE`) |
 
 ## Libraries fetched at build time (vcpkg, not stored in this repository)
 

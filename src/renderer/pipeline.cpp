@@ -95,8 +95,22 @@ VkPipeline createGraphicsPipeline(VulkanContext& context, const GraphicsPipeline
     }
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     const bool hasColor = desc.colorFormat != VK_FORMAT_UNDEFINED;
-    blend.attachmentCount = hasColor ? 1u : 0u;
-    blend.pAttachments = hasColor ? &blendAttachment : nullptr;
+    std::vector<VkPipelineColorBlendAttachmentState> blendAttachments;
+    std::vector<VkFormat> colorFormats;
+    if (hasColor) {
+        blendAttachments.push_back(blendAttachment);
+        colorFormats.push_back(desc.colorFormat);
+        VkPipelineColorBlendAttachmentState extra{};
+        extra.colorWriteMask = desc.writeExtraColor ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                                       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+                                                    : 0u;
+        for (VkFormat format : desc.extraColorFormats) {
+            blendAttachments.push_back(extra);
+            colorFormats.push_back(format);
+        }
+    }
+    blend.attachmentCount = static_cast<uint32_t>(blendAttachments.size());
+    blend.pAttachments = blendAttachments.empty() ? nullptr : blendAttachments.data();
 
     std::vector<VkDynamicState> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     if (desc.dynamicCullAndFrontFace) {
@@ -109,8 +123,8 @@ VkPipeline createGraphicsPipeline(VulkanContext& context, const GraphicsPipeline
     dynamic.pDynamicStates = dynamicStates.data();
 
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    rendering.colorAttachmentCount = hasColor ? 1u : 0u;
-    rendering.pColorAttachmentFormats = hasColor ? &desc.colorFormat : nullptr;
+    rendering.colorAttachmentCount = static_cast<uint32_t>(colorFormats.size());
+    rendering.pColorAttachmentFormats = colorFormats.empty() ? nullptr : colorFormats.data();
     rendering.depthAttachmentFormat = desc.depthFormat;
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};

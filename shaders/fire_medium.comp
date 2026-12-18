@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// The coarse optical copy of one fire volume (see fire_common.glsl): each cell averages 3 x 3 x 3
+// points of the field, so emission and extinction are conserved.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#include "fire_common.glsl"
+#include "fire_field.glsl"
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D mediumImage;
+layout(push_constant) uniform Push { uint volume; } push;
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), size = imageSize(mediumImage);
+    if (any(greaterThanEqual(c, size))) return;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < 27; ++i) {
+        vec3 o = (vec3(i % 3, (i / 3) % 3, i / 9) + 0.5) / 3.0;
+        vec3 p = (fire.volumes[push.volume].boxToWorld * vec4((vec3(c) + o) / vec3(size), 1.0)).xyz;
+        float skip;
+        FireSample s = fireFieldSample(push.volume, p, skip);
+        sum += vec4(s.emission, s.soot + s.smoke);
+    }
+    sum /= 27.0;
+    if (any(isnan(sum)) || any(isinf(sum))) sum = vec4(0.0);
+    // The faces stay empty, so clamped filtering outside the box returns nothing.
+    if (any(equal(c, ivec3(0))) || any(equal(c, size - 1))) sum *= c.y == 0 && all(greaterThan(c.xz, ivec2(0))) && all(lessThan(c.xz, size.xz - 1)) ? 1.0 : 0.0;
+    imageStore(mediumImage, c, min(sum, vec4(60000.0)));
+}

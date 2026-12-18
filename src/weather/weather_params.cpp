@@ -20,6 +20,10 @@ constexpr const char* kFieldNames[WeatherParams::kFieldCount] = {
     "turbidity", "fog_density", "fog_height", "sun_intensity", "auto_exposure", "exposure_compensation", "exposure_adaptation",
     "bortle", "skyglow_scale", "skyglow_temperature",
     "lightning_frequency", "transition_seconds", "audio_volume",
+    "cloud_stretch", "cloud_band_direction", "cloud_undulation",
+    "mid_coverage", "mid_base", "mid_top", "mid_type", "mid_density", "mid_stretch", "mid_undulation",
+    "cirrus_base", "cirrus_thickness", "cirrus_stretch", "wind_aloft_speed", "wind_aloft_direction",
+    "deck_edge",
 };
 
 size_t indexOf(const float WeatherParams::*member) {
@@ -41,6 +45,7 @@ const char* presetName(WeatherPreset preset) {
     case WeatherPreset::Thunderstorm: return "Thunderstorm";
     case WeatherPreset::Fog: return "Fog";
     case WeatherPreset::Snow: return "Snow";
+    case WeatherPreset::TwilightDeck: return "Twilight deck (after sunset)";
     default: return "?";
     }
 }
@@ -57,6 +62,7 @@ const char* presetId(WeatherPreset preset) {
     case WeatherPreset::Thunderstorm: return "thunderstorm";
     case WeatherPreset::Fog: return "fog";
     case WeatherPreset::Snow: return "snow";
+    case WeatherPreset::TwilightDeck: return "twilight_deck";
     default: return "unknown";
     }
 }
@@ -65,7 +71,8 @@ const char* fieldName(size_t index) { return index < WeatherParams::kFieldCount 
 
 bool fieldIsAngle(size_t index) {
     return index == indexOf(&WeatherParams::sunAzimuth) || index == indexOf(&WeatherParams::windDirection) ||
-           index == indexOf(&WeatherParams::sunAzimuthOffset);
+           index == indexOf(&WeatherParams::sunAzimuthOffset) || index == indexOf(&WeatherParams::cloudBandDirection) ||
+           index == indexOf(&WeatherParams::windAloftDirection);
 }
 
 // Presets describe physical conditions only - cloud amount, type, density and altitude, rain and snow
@@ -223,6 +230,42 @@ WeatherParams presetParams(WeatherPreset preset) {
         p.turbidity = 3.0f;
         p.fogDensity = 0.1f; // the falling snow itself adds ~4 /km
         p.fogHeight = 300.0f;
+        break;
+    case WeatherPreset::TwilightDeck:
+        // The reference photographs (references/, 2026-12-02): a few minutes after sunset, broad bands of
+        // stratocumulus under a thinner altocumulus layer, lit from below by the sun under the horizon.
+        // Physical conditions only: sun 1 deg below the horizon, decks at 1.7-2.9 km and 3.6-4.3 km. (At -2.5 deg
+        // every deck within ~130 km is in the Earth's shadow: the photographs' lit undersides reach 40 deg.)
+        p.sunFromTime = 0.0f;
+        p.sunElevation = -1.0f; // geometric; ~5 min after sunset at mid latitudes in late autumn
+        p.sunAzimuth = 255.0f;
+        p.timeOfDay = 17.2f;
+        p.cloudCoverage = 0.72f;
+        p.cloudDensity = 1.0f;
+        p.cloudBase = 1700.0f;
+        p.cloudTop = 2900.0f;
+        p.cloudType = 0.28f;
+        p.convection = 0.15f;
+        p.erosion = 0.45f;
+        p.cloudScale = 1.4f;
+        p.cloudStretch = 3.5f;
+        p.cloudBandDirection = 345.0f;
+        p.cloudUndulation = 260.0f;
+        p.midCoverage = 0.45f;
+        p.midBase = 3600.0f;
+        p.midTop = 4300.0f;
+        p.midType = 0.27f;
+        p.midDensity = 0.55f;
+        p.midStretch = 4.0f;
+        p.midUndulation = 180.0f;
+        p.cirrus = 0.0f; // none visible in the photographs (a cirrus would still be white at this sun: lit from 7.5 km)
+        p.cirrusBase = 8000.0f;
+        p.windSpeed = 4.0f;
+        p.windAloftSpeed = 14.0f;
+        p.windAloftDirection = 80.0f;
+        p.turbidity = 2.2f;
+        p.fogDensity = 0.0f;
+        p.deckEdge = 35.0f; // the sheet ends towards the sunset: the glowing horizon band of the photographs
         break;
     default: break;
     }

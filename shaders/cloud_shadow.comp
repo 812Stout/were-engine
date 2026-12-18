@@ -1,32 +1,23 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-// Cloud shadow map: optical depth of the cloud layer along the sun direction, stored on the
-// cloud base plane over weather.shadowMap.z metres around the camera (cloud space). Used for
-// cloud shadows on the scene (path tracer), crepuscular rays in the haze and the aerial
-// perspective of the composite.
+// Cloud shadow map (multi-layer since 2026-12-02): for the key light's ray through each point of the lowest
+// layer's base plane (weather.shadowMap.z metres around weather.shadowMap.xy, world ground frame), channel
+// k holds the optical depth through cloud layers k and above (RGBA = layers >= 0, 1, 2, 3). Used for the
+// clouds' shadows on the scene (path tracer, rasterizer), crepuscular rays in the haze - between layers too
+// - and the aerial perspective of the composite.
 //
-// Sampling (revised 2026-11-15): the path through the layer is up to 30 km long at a low sun.
-// The first version took 20 steps (1.5 km apart) with a static interleaved-gradient jitter per
-// texel - so the map carried a fixed diagonal noise pattern which the haze projected into the
-// sky as fragmented, streaky shafts. Now: up to 32 steps of at most ~300 m (more where the
-// path is long), white-noise jitter that changes every frame, and an exponential history in
-// cloud space (ping-pong images; the map centre moves in whole texels, so the history is
-// shifted exactly). The accumulated map converges to a smooth optical depth while following
-// cloud evolution within a few frames. Clouds are fixed in cloud space (the wind moves cloud
-// space itself), so history stays valid while they drift.
-//
-// Revised 2026-11-23: the stored depth covers the sun's WHOLE path through the layer. The march
-// used to stop after 30 km (and treated suns below ~3 deg as 3 deg high): at dawn the remaining
-// 100-200 km of a storm deck towards the sun were ignored and its gaps lit the ground. Now the
-// explicit march covers the first <= 30 km of the true path (sphere geometry, any sun elevation)
-// and the rest adds the statistical optical depth of the measured cloud field (cloud_layer.comp).
+// Per layer: explicit march of the first <= 30 km of the ray inside the layer's shell (6-20 steps of at most
+// ~400 m, lod 1, white-noise jitter changing every frame), the rest of the crossing from the layer's
+// statistical far field (cloud_layer.comp). Ice layers (cirrus, optical depth ~0.1-2) only statistically.
+// Exponential history in the world ground frame (ping-pong images, the map centre moves in whole texels so
+// the history is shifted exactly; cloud drift between two frames is a fraction of a texel).
 
 #include "weather_common.glsl"
 #include "clouds.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 14, r32f) uniform writeonly image2D shadowOut;
+layout(set = 0, binding = 14, rgba32f) uniform writeonly image2D shadowOut;
 layout(set = 0, binding = 23) uniform sampler2D shadowHistory;
 
 layout(push_constant) uniform Push {
@@ -50,43 +41,56 @@ void main() {
     if (any(greaterThanEqual(pixel, size))) return;
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     vec2 q = weather.shadowMap.xy + (uv - 0.5) * weather.shadowMap.z;
-    // Planet-frame position of this column (inverse of cloudSpace()).
-    vec2 local = q - weather.cameraPosition.xz / weather.cameraPosition.w + weather.cloudMotion.xy;
+    vec2 local = q - weather.cameraPosition.xz / weather.cameraPosition.w; // planet frame
 
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
-    // The key light (Sun by day, Moon by night: WeatherFrame::keyLight).
+    int n = cloudLayerCount();
     vec3 L = celestialDirection(keyLight());
-    vec3 start = vec3(local.x, kPlanetRadius + base, local.y);
-    // The beam's path from the base point through the layer: out through the top, or (sun below
-    // the horizon) back down through the base - then it never crossed the layer.
-    float exitTop = raySphere(start, L, kPlanetRadius + top).y;
-    vec2 baseHit = raySphere(start, L, kPlanetRadius + base - 1.0);
-    bool descends = L.y < 0.0 && baseHit.x > 0.0;
-    float fullPath = descends ? 0.0 : min(max(exitTop, 0.0), 400000.0);
-    float pathLength = min(fullPath, 30000.0);
-    // Bounded loop (GPU watchdog safety): 12..32 steps.
-    int steps = clamp(int(pathLength / 300.0), 12, 32);
-    float ds = pathLength / float(steps);
+    vec3 start = vec3(local.x, kPlanetRadius + weather.cloudLayer.x, local.y);
     float jitter = hashJitter(pixel, push.frame);
-    float depth = 0.0;
-    for (int i = 0; i < steps; ++i) {
-        vec3 p = start + L * ((float(i) + jitter) * ds);
-        depth += cloudDensity(p, 1).density * ds;
+    float layerDepth[kMaxCloudLayers];
+    for (int j = 0; j < kMaxCloudLayers; ++j) {
+        layerDepth[j] = 0.0;
+        if (j >= n) continue;
+        float Rb = kPlanetRadius + layerBase(j), Rt = kPlanetRadius + layerTop(j);
+        // The ray's part inside this layer's shell (above the start plane, going up towards the light;
+        // a light below the horizon descends from the base plane and crosses no layer).
+        vec2 outer = raySphere(start, L, Rt);
+        if (outer.y <= 0.0) continue;
+        vec2 inner = raySphere(start, L, Rb - 1.0);
+        float t0 = j == 0 ? 0.0 : max(inner.y, 0.0);
+        float t1 = outer.y;
+        if (L.y < 0.0 && inner.x > 0.0) t1 = min(t1, inner.x);
+        if (t1 <= t0) continue;
+        float fullPath = min(t1 - t0, 400000.0);
+        bool ice = weather.cloudLayers[j].mapInfo.z > 0.5;
+        float explicitLength = ice ? 0.0 : min(fullPath, 30000.0);
+        float depth = 0.0;
+        if (explicitLength > 0.0) {
+            int steps = clamp(int(explicitLength / 400.0), 6, 20);
+            float ds = explicitLength / float(steps);
+            for (int i = 0; i < steps; ++i)
+                depth += cloudDensity(start + L * (t0 + (float(i) + jitter) * ds), j, 1).sigma * ds;
+            depth *= 0.85; // detail-free density overestimates the eroded cloud slightly
+        }
+        if (fullPath > explicitLength + 1.0) {
+            depth += -log(max(layerPathTransmittance(j, start + L * (t0 + explicitLength), L), 1e-6));
+        }
+        layerDepth[j] = depth;
     }
-    // The detail-free density overestimates the eroded cloud slightly: scaled down.
-    depth *= weather.cloudMisc.y * 0.85;
-    // The rest of the path (statistical; the explicit end point lies inside the layer).
-    if (fullPath > pathLength + 1.0) depth += -log(max(cloudFarLightTransmittance(length(start + L * pathLength) - kPlanetRadius, keyLight()), 1e-6));
+    vec4 result = vec4(0.0);
+    float acc = 0.0;
+    for (int j = kMaxCloudLayers - 1; j >= 0; --j) {
+        acc += layerDepth[j];
+        result[j] = acc;
+    }
 
     if (push.blend < 1.0) {
         ivec2 shift = ivec2(int(push.face << 16u) >> 16, int(push.face) >> 16);
         ivec2 previous = pixel + shift;
         if (all(greaterThanEqual(previous, ivec2(0))) && all(lessThan(previous, size))) {
-            float history = texelFetch(shadowHistory, previous, 0).r;
-            // Accumulate transmittance-weighted: optical depth itself is averaged (the shading
-            // uses exp(-depth) of the mean; the jitter noise is small after a few frames).
-            if (history >= 0.0 && history < 1e4) depth = mix(history, depth, push.blend);
+            vec4 history = texelFetch(shadowHistory, previous, 0);
+            if (all(greaterThanEqual(history, vec4(0.0))) && all(lessThan(history, vec4(1e4)))) result = mix(history, result, push.blend);
         }
     }
-    imageStore(shadowOut, pixel, vec4(depth, 0.0, 0.0, 0.0));
+    imageStore(shadowOut, pixel, result);
 }

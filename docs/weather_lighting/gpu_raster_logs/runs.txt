@@ -1,0 +1,12 @@
+g1_clear_noon exit=0
+g2_clear_sunrise exit=0
+g3_partly_sunset exit=0
+g4_overcast_noon exit=0
+g5_rain_6am exit=0
+g5b_rain_6am_court exit=0
+g6_rain_noon exit=0
+g7_storm_sunset exit=0
+g8_twilight_overcast exit=0
+g9_rain_noon_extinction exit=0
+g10_partly_suntrans exit=0
+done

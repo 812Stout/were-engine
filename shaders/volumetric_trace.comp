@@ -1,0 +1,307 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+// Light scattered towards the camera along one ray per reduced-resolution pixel: radiative transfer
+// with extinction, absorption (1 - albedo) and single scattering.
+//
+//   dust   stratified samples where the ray crosses dust volumes
+//   haze   stratified samples of the outdoor haze and of the weather's air (sunlit part), from the camera
+//   sun    the key celestial light (Sun by day, Moon by night): a shadow ray over its disc per sample,
+//          coloured by thin glass, dimmed by the clouds. Without ray tracing: the shadow map cascades
+//   lamps  point lights, picked by what they can contribute to the ray; the point on the ray is sampled
+//          by equi-angular sampling (Kulla & Fajardo 2012), one shadow ray each
+//   sky    a direction drawn from the phase function, a ray that must leave the scene
+//
+// Output: rgb = scattered radiance x storage scale, a = transmittance to the surface;
+//         info = guide distance of the surface, mean distance of the scattered light (reprojection).
+// Not modelled: absorption by the media between a light and the scattering point, multiple scattering.
+#ifdef RAY_TRACING
+#extension GL_EXT_ray_query : require
+#endif
+#include "common.glsl"
+#ifdef WEATHER
+#define WEATHER_SET 4
+#include "sky_common.glsl"
+#endif
+#ifdef RAY_TRACING
+#include "volumetric_rays.glsl"
+#endif
+#include "volumetric_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2DArrayShadow shadowMap;
+layout(set = 0, binding = 5) uniform samplerCube environmentMap;
+layout(set = 3, binding = 1, r32f) uniform readonly image2D guideImage;
+layout(set = 3, binding = 3, rgba16f) uniform writeonly image2D scatterImage;
+layout(set = 3, binding = 4, rgba16f) uniform writeonly image2D infoImage;
+layout(set = 3, binding = 13) uniform sampler3D enclosureGrid;
+
+uint rng;
+
+// --- media ------------------------------------------------------------------------------------------
+
+float valueNoise(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float c[8];
+    for (int k = 0; k < 8; ++k) {
+        uvec3 q = uvec3(ivec3(i) + ivec3(k & 1, (k >> 1) & 1, k >> 2));
+        c[k] = float(volHash(q.x * 73856093u ^ q.y * 19349663u ^ q.z * 83492791u) >> 8u) / 16777216.0;
+    }
+    return mix(mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y), mix(mix(c[4], c[5], f.x), mix(c[6], c[7], f.x), f.y), f.z);
+}
+
+// Scattering coefficient (rgb) and extinction (a) of the dust at p; its answer to sun, lamps and sky.
+vec4 dustAt(vec3 p, out vec3 gain) {
+    vec4 sum = vec4(0.0);
+    gain = vec3(0.0);
+    for (int i = 0; i < int(vol.state.y); ++i) {
+        DustVolume v = vol.volumes[i];
+        vec3 inside = min(p - v.minFeather.xyz, v.maxSigma.xyz - p);
+        float edge = min(inside.x, min(inside.y, inside.z));
+        if (edge <= 0.0) continue;
+        float sigma = v.maxSigma.w * smoothstep(0.0, max(v.minFeather.w, 1e-3), edge);
+        if (v.albedo.w > 0.5 && (vol.state.w & VOL_FLAG_ENCLOSURE) != 0u) { // without ray tracing: the whole box
+            vec3 uvw = (p - v.minFeather.xyz) / (v.maxSigma.xyz - v.minFeather.xyz);
+            float halfCell = 0.5 * float(kMaxVolumes) / float(textureSize(enclosureGrid, 0).z);
+            uvw.z = (clamp(uvw.z, halfCell, 1.0 - halfCell) + float(i)) / float(kMaxVolumes);
+            sigma *= smoothstep(0.72, 0.9, textureLod(enclosureGrid, uvw, 0.0).r);
+        }
+        sum += vec4(v.albedo.rgb * sigma, sigma);
+        gain += v.gain.xyz * sigma;
+    }
+    gain /= max(sum.a, 1e-9);
+    if (vol.temporal.w > 0.0 && sum.a > 0.0) { // slow currents of thicker and thinner air
+        vec3 q = p / vol.cameraPosition.w;
+        float n = valueNoise(q * 1.3 + vec3(0.06, -0.025, 0.04) * vol.temporal.z) * 0.65 +
+                  valueNoise(q * 3.1 - vec3(0.05, 0.04, -0.07) * vol.temporal.z) * 0.35;
+        sum *= 1.0 + vol.temporal.w * (2.0 * n - 1.0);
+    }
+    return sum;
+}
+
+// --- lights -----------------------------------------------------------------------------------------
+
+vec3 sunTransmittance(vec3 p, vec3 L) {
+#ifdef RAY_TRACING
+    float r = max(frame.rtParams.z, 0.0047) * sqrt(volRandom(rng)), a = 2.0 * kVolPi * volRandom(rng);
+    vec3 T = normalize(abs(L.y) < 0.99 ? cross(vec3(0.0, 1.0, 0.0), L) : vec3(1.0, 0.0, 0.0));
+    return volTransmittance(p, normalize(L + (T * cos(a) + cross(L, T) * sin(a)) * r), kSkyDistance, 0u);
+#else
+    if ((vol.state.w & VOL_FLAG_SHADOW_MAPS) == 0u) return vec3(0.0); // no visibility, no shafts: never unshadowed fog
+    uint count = uint(frame.shadowParams.w);
+    float depth = -(frame.view * vec4(p, 1.0)).z;
+    for (uint i = 0u; i < count; ++i) {
+        if (depth >= frame.cascadeSplits[i]) continue;
+        vec4 clip = frame.cascadeViewProj[i] * vec4(p, 1.0);
+        vec3 coord = vec3(clip.xy * 0.5 + 0.5, clip.z);
+        if (any(lessThan(coord.xy, vec2(0.0))) || any(greaterThan(coord.xy, vec2(1.0)))) continue;
+        return coord.z >= 1.0 ? vec3(1.0) : vec3(texture(shadowMap, vec4(coord.xy, float(i), coord.z)));
+    }
+    return vec3(0.0);
+#endif
+}
+
+#ifdef WEATHER
+vec3 planetPoint(vec3 p) { return planetCamera() + (p - weather.cameraPosition.xyz) / weather.cameraPosition.w; }
+float cloudTransmittance(vec3 p) { return cloudKeyVisibility(planetPoint(p)); }
+vec3 skyRadiance(vec3 d) { return textureLod(weatherSkyCube, d, 3.0).rgb; }
+#else
+float cloudTransmittance(vec3 p) { return 1.0; }
+vec3 skyRadiance(vec3 d) {
+    if ((vol.state.w & VOL_FLAG_ENVIRONMENT) == 0u) return mix(frame.ambientGround.rgb, frame.ambientSky.rgb, d.y * 0.5 + 0.5);
+    return min(textureLod(environmentMap, d, 4.0).rgb * frame.environmentParams.z, vec3(50.0));
+}
+#endif
+
+// A rare bright sample must not leave a sparkle: bounded in display units.
+vec3 bounded(vec3 radiance, float limit) {
+    float l = volLuminance(radiance) * vol.range.y;
+    return l > limit ? radiance * (limit / l) : radiance;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, ivec2(vol.resolution.zw)))) return;
+    // Alternating nearest / furthest surface of the block: both sides of an edge find a neighbour of
+    // their own depth when the result is brought back to full resolution.
+    int n = int(vol.state.z);
+    ivec2 last = ivec2(vol.resolution.xy) - 1;
+    bool furthest = ((pixel.x + pixel.y) & 1) == 0;
+    float surface = furthest ? 0.0 : kSkyDistance;
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            float t = imageLoad(guideImage, min(pixel * n + ivec2(x, y), last)).r;
+            surface = furthest ? max(surface, t) : min(surface, t);
+        }
+    vec2 uv = (vec2(pixel) + 0.5) * float(n) / vol.resolution.xy;
+    vec3 o = vol.cameraPosition.xyz, d = volViewDirection(uv);
+    rng = volHash(uint(pixel.x) + volHash(uint(pixel.y) + volHash(vol.state.x)));
+    float dither = volDither(pixel, vol.state.x);
+
+    vec3 L = normalize(frame.sunDirection.xyz);
+    bool sunOn = dot(frame.sunColor.rgb, vec3(1.0)) > 0.0 && vol.medium.z > 0.0;
+    vec3 sunLight = frame.sunColor.rgb * vol.medium.z;
+    float phaseSun = volPhase(dot(d, L), vol.medium.y);
+
+    vec3 scattered = vec3(0.0);
+    float meanDistance = 0.0, meanWeight = 0.0;
+
+    // --- dust ---------------------------------------------------------------------------------------
+    vec2 span = volDustSpan(o, d);
+    float dust0 = span.x, dust1 = min(span.y, surface);
+    bool dust = dust1 > dust0 && vol.counts.x > 0u;
+    float tauDust = 0.0;
+    float skyT = -1.0; // where the sky sample starts (reservoir over the dust samples)
+    vec3 skyWeight = vec3(0.0);
+    float skySum = 0.0;
+    if (dust) {
+        int steps = int(vol.counts.x);
+        float dt = (dust1 - dust0) / float(steps);
+        // One cloud lookup: a room is small against a cloud's shadow.
+        float clouds = sunOn ? cloudTransmittance(o + d * (0.5 * (dust0 + dust1))) : 0.0;
+        for (int i = 0; i < steps; ++i) {
+            float t = dust0 + (float(i) + dither) * dt;
+            vec3 p = o + d * t;
+            vec3 gain;
+            vec4 sigma = dustAt(p, gain);
+            if (sigma.a <= 1e-6) continue;
+            // Energy-conserving integration over the step (Hillaire 2015).
+            float arriving = exp(-tauDust) * (1.0 - exp(-sigma.a * dt)) / sigma.a;
+            tauDust += sigma.a * dt;
+            vec3 weight = sigma.rgb * arriving;
+            float w = volLuminance(weight);
+            skySum += w;
+            if (volRandom(rng) * skySum < w) {
+                skyT = t;
+                skyWeight = weight * (gain.z / max(w, 1e-12));
+            }
+            if (clouds <= 1e-3) continue;
+            vec3 light = weight * (gain.x * phaseSun * clouds) * sunLight * sunTransmittance(p, L);
+            scattered += light;
+            float l = volLuminance(light);
+            meanDistance += l * t;
+            meanWeight += l;
+        }
+    }
+
+    // --- outdoor haze and the weather's air -----------------------------------------------------------
+    // The sky already holds the weather's sunlit air, unshadowed: there only what is in shadow is taken away.
+    float hazeEnd = min(surface, vol.range.x);
+    float unshadowed = volIsSky(surface) ? 1.0 : 0.0;
+    bool air = (vol.state.w & VOL_FLAG_AIR) != 0u;
+    bool haze = (vol.medium.x > 0.0 || air) && vol.counts.y > 0u && hazeEnd > 0.0;
+    float tauHaze = haze ? vol.medium.x * hazeEnd : 0.0;
+    if (haze && sunOn) {
+        int steps = int(vol.counts.y);
+        float before = 0.0;
+        for (int i = 0; i < steps; ++i) {
+            // Closer together near the camera, where shafts are wide on screen.
+            float f = float(i + 1) / float(steps);
+            float after = hazeEnd * f * sqrt(f);
+            float t = mix(before, after, dither), dt = after - before;
+            before = after;
+            vec3 p = o + d * t;
+            float through = exp(-vol.medium.x * t - (dust ? tauDust * clamp((t - dust0) / (dust1 - dust0), 0.0, 1.0) : 0.0));
+            float clouds = cloudTransmittance(p);
+            if (clouds <= 1e-3) continue;
+            vec3 visible = sunTransmittance(p, L);
+            vec3 light = vec3(vol.medium.x * phaseSun) * sunLight * visible;
+#ifdef WEATHER
+            if (air) {
+                vec3 q = planetPoint(p);
+                AirSample a = airAt(length(q) - kPlanetRadius);
+                // The share the weather composite left out (weather_composite.comp, sunHandover).
+                float share = 1.0 - smoothstep(0.7, 1.0, t / vol.range.x);
+                light += airSingleLight(a, q, d, keyLight()) * exp(-a.extinction * (t / weather.cameraPosition.w)) *
+                         (visible * vol.medium.z - unshadowed) * (share / weather.cameraPosition.w);
+            }
+#endif
+            light *= clouds * through * dt;
+            scattered += light;
+            float l = abs(volLuminance(light));
+            meanDistance += l * t;
+            meanWeight += l;
+        }
+    }
+
+#ifdef RAY_TRACING
+    // --- lamps ----------------------------------------------------------------------------------------
+    bool medium = dust || vol.medium.x > 0.0;
+    float a0 = vol.medium.x > 0.0 ? 0.0 : dust0, a1 = vol.medium.x > 0.0 ? max(hazeEnd, dust ? dust1 : 0.0) : dust1;
+    if (medium && vol.counts.z > 0u && vol.medium.w > 0.0 && a1 > a0) {
+        for (uint s = 0u; s < vol.counts.z; ++s) {
+            uint chosen = 0xFFFFFFFFu;
+            float sum = 0.0, chosenWeight = 0.0;
+            for (uint i = 0u; i < min(frame.lightCount, uint(MAX_POINT_LIGHTS)); ++i) {
+                vec3 c = frame.lights[i].positionRange.xyz - o;
+                float power = volLuminance(frame.lights[i].color.rgb);
+                float range = frame.lights[i].positionRange.w;
+                float along = dot(c, d), D2 = max(dot(c, c) - along * along, 1e-4);
+                if (power <= 0.0 || D2 > range * range) continue;
+                float D = sqrt(D2);
+                float w = power * (atan((a1 - along) / D) - atan((a0 - along) / D)) / D;
+                if (w <= 0.0) continue;
+                sum += w;
+                if (volRandom(rng) * sum < w) {
+                    chosen = i;
+                    chosenWeight = w;
+                }
+            }
+            if (chosen == 0xFFFFFFFFu) break;
+            vec3 c = frame.lights[chosen].positionRange.xyz - o;
+            float along = dot(c, d), D = sqrt(max(dot(c, c) - along * along, 1e-4));
+            float angle0 = atan((a0 - along) / D), angle1 = atan((a1 - along) / D);
+            float angle = mix(angle0, angle1, (float(s) + volDither(pixel + ivec2(37, 17), vol.state.x)) / float(vol.counts.z));
+            float t = clamp(along + D * tan(angle), a0, a1);
+            float pdf = D / ((angle1 - angle0) * (D * D + (t - along) * (t - along)));
+            vec3 p = o + d * t;
+            vec3 gain = vec3(0.0);
+            vec4 sigma = dust ? dustAt(p, gain) : vec4(0.0);
+            sigma.rgb *= gain.y;
+            if (t < hazeEnd) sigma += vec4(vol.medium.x);
+            if (sigma.a <= 1e-6) continue;
+            vec3 to = frame.lights[chosen].positionRange.xyz - p;
+            float distanceSq = dot(to, to), distance = sqrt(distanceSq);
+            vec3 l = to / max(distance, 1e-4);
+            float attenuation = pointLightAttenuation(distanceSq, frame.lights[chosen].positionRange.w);
+            if (attenuation <= 0.0) continue;
+            vec3 visible = volTransmittance(p, l, distance * 0.999, chosen + 1u);
+            float through = exp(-vol.medium.x * min(t, hazeEnd) - (dust ? tauDust * clamp((t - dust0) / (dust1 - dust0), 0.0, 1.0) : 0.0));
+            vec3 light = sigma.rgb * frame.lights[chosen].color.rgb * visible *
+                         (attenuation * volPhase(dot(d, l), vol.medium.y) * through * vol.medium.w * sum /
+                          (chosenWeight * pdf * float(vol.counts.z)));
+            light = bounded(light, 4.0);
+            scattered += light;
+            float w = volLuminance(light);
+            meanDistance += w * t;
+            meanWeight += w;
+        }
+    }
+
+    // --- sky through the openings -----------------------------------------------------------------------
+    if (vol.counts.w > 0u && vol.range.w > 0.0 && skyT >= 0.0) {
+        vec3 T = normalize(abs(d.y) < 0.99 ? cross(vec3(0.0, 1.0, 0.0), d) : vec3(1.0, 0.0, 0.0)), B = cross(d, T);
+        float g = vol.medium.y;
+        for (uint s = 0u; s < vol.counts.w; ++s) {
+            float u = (float(s) + volRandom(rng)) / float(vol.counts.w), phi = 2.0 * kVolPi * volRandom(rng);
+            float k = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
+            float cosT = abs(g) < 1e-3 ? 1.0 - 2.0 * u : clamp((1.0 + g * g - k * k) / (2.0 * g), -1.0, 1.0);
+            float sinT = sqrt(max(1.0 - cosT * cosT, 0.0));
+            vec3 w = normalize(d * cosT + (T * cos(phi) + B * sin(phi)) * sinT);
+            vec3 visible = volTransmittance(o + d * skyT, w, kSkyDistance, 0u);
+            if (visible == vec3(0.0)) continue;
+            vec3 light = bounded(skyWeight * skySum * skyRadiance(w) * visible * (vol.range.w / float(vol.counts.w)), 2.0);
+            scattered += light;
+            float l = volLuminance(light);
+            meanDistance += l * skyT;
+            meanWeight += l;
+        }
+    }
+#endif
+
+    float mean = meanWeight > 0.0 ? meanDistance / meanWeight : dust ? 0.5 * (dust0 + dust1) : min(surface, 20.0 * vol.cameraPosition.w);
+    scattered *= vol.range.y;
+    if (any(isnan(scattered)) || any(isinf(scattered))) scattered = vec3(0.0);
+    imageStore(scatterImage, pixel, vec4(clamp(scattered, vec3(-60000.0), vec3(60000.0)), exp(-tauDust - tauHaze)));
+    imageStore(infoImage, pixel, vec4(volGuideDistance(surface, span.y), mean, min(meanWeight * vol.range.y, 60000.0), 1.0));
+}

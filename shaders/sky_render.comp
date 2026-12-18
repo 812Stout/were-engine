@@ -23,38 +23,43 @@ layout(push_constant) uniform Push {
     float blend;
 } push;
 
-// Whether any full-resolution pixel this half-resolution pixel can contribute to (bilinear
-// upsampling footprint: 4 x 4) shows the sky. Pixels fully covered by geometry are not marched.
-bool skyPossible(ivec2 halfPixel) {
+// Whether any full-resolution pixel this sky-view pixel can contribute to (bilinear upsampling footprint)
+// shows the sky. Pixels fully covered by geometry are not marched. The sky view runs at full, half or
+// quarter resolution (quality preset): the footprint scales with it, probed on a 4 x 4 grid.
+bool skyPossible(ivec2 skyPixel) {
     ivec2 full = ivec2(weather.resolution.xy);
-    ivec2 base = halfPixel * 2 - 1;
+    vec2 ratio = weather.resolution.xy / max(weather.resolution.zw, vec2(1.0));
+    vec2 lo = (vec2(skyPixel) - 0.5) * ratio, hi = (vec2(skyPixel) + 1.5) * ratio;
     bool raster = (weather.flags.x & WEATHER_FLAG_RASTER_DEPTH) != 0u;
     for (int y = 0; y < 4; ++y)
         for (int x = 0; x < 4; ++x) {
-            ivec2 p = clamp(base + ivec2(x, y), ivec2(0), full - 1);
+            ivec2 p = clamp(ivec2(mix(lo, hi, (vec2(x, y) + 0.5) / 4.0)), ivec2(0), full - 1);
             if (raster ? texelFetch(rasterDepth, p, 0).r >= 1.0 : imageLoad(sceneDistanceImage, p).r < 0.0) return true;
         }
     return false;
 }
 
+float blueAt(ivec2 p, uint k) {
+    ivec2 o = ivec2(fract(vec2(0.7548776662, 0.5698402910) * float(k)) * 64.0);
+    return fract(texelFetch(blueNoise, (p + o) & 63, 0).r + float(k) * 0.61803399);
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     bool quarter = (weather.flags.x & WEATHER_FLAG_QUARTER) != 0u && (weather.flags.x & WEATHER_FLAG_HISTORY) != 0u;
+    // Ray-march jitter: blue noise (64 x 64 void-and-cluster mask), shifted along the R2 sequence and
+    // rotated by the golden ratio once per march of the pixel (2026-12-02; was interleaved gradient noise).
     float jitter;
     if (push.mode == 0u && quarter) {
-        // Quarter rate: a pixel is marched every 4th frame. Its jitter must advance once per march
-        // (frame / 4), and the 4 pixels of a 2 x 2 block are offset by quarters so that together
-        // they stratify [0, 1). The earlier per-pixel IGN of the full frame index advanced each
-        // pixel by 4 x 0.618 = 0.472 per march (an almost alternating sequence) and evaluated IGN
-        // on a sub-lattice it is not designed for: the residual noise kept IGN's diagonal structure.
+        // Quarter rate: a pixel is marched every 4th frame; the 4 pixels of a 2 x 2 block are offset by
+        // quarters so that together they stratify [0, 1).
         uint blockClass = uint((pixel.x & 1) + 2 * (pixel.y & 1));
-        jitter = fract(wNoise(vec2(pixel >> 1), float(push.frame >> 2u)) + 0.25 * float(blockClass));
+        jitter = fract(blueAt(pixel >> 1, push.frame >> 2u) + 0.25 * float(blockClass));
     } else if (push.mode == 0u) {
-        jitter = wNoise(vec2(pixel), float(push.frame));
+        jitter = blueAt(pixel, push.frame);
     } else {
-        // Cube face: updated every 6th frame, so its jitter advances once per update (the frame
-        // index advanced it by 6 x 0.618 = 0.708 per update - a poorly distributed sequence).
-        jitter = wNoise(vec2(pixel) + vec2(float(push.face) * 17.0, 0.0), float(push.frame / 6u));
+        // Cube face: updated every 6th frame, so its jitter advances once per update.
+        jitter = blueAt(pixel + ivec2(int(push.face) * 17, 0), push.frame / 6u);
     }
     if (push.mode == 0u) {
         ivec2 size = imageSize(skyRawOut);
@@ -72,8 +77,14 @@ void main() {
         vec2 ndc = (vec2(pixel) + 0.5) / vec2(size) * 2.0 - 1.0;
         vec4 target = weather.invViewProj * vec4(ndc, 1.0, 1.0);
         vec3 d = normalize(target.xyz / target.w - weather.cameraPosition.xyz);
-        gExactCloudTransmittance = true; // the composite occludes the Sun, the Moon and the stars with it
-        SkyResult sky = renderSky(d, int(weather.cloudQuality.x), int(weather.cloudQuality.y), 10, jitter);
+        // The composite occludes the Sun, the Moon and the stars with the cloud transmittance: an exact value
+        // (density-only continuation past the lit march's cut-off) only where one of them can be seen - near
+        // the Sun's or the Moon's disc while above the horizon, or anywhere once the sky is dark enough for
+        // stars (sun below -6 deg). Elsewhere it would only cost time (2026-12-02 optimisation).
+        float nearSun = dot(d, weather.sunDirection.xyz), nearMoon = dot(d, weather.moonDirection.xyz);
+        gExactCloudTransmittance = (nearSun > 0.9994 && weather.sunDirection.y > -0.02) || (nearMoon > 0.9994 && weather.moonDirection.y > -0.02) ||
+                                   (weather.sunDirection.y < -0.1 && weather.nightSky.z > 0.0);
+        SkyResult sky = renderSky(d, int(weather.cloudQuality.x), int(weather.cloudQuality.y), (weather.flags.x & WEATHER_FLAG_REFERENCE) != 0u ? 32 : 10, jitter);
         vec3 radiance = min(sky.radiance, vec3(60000.0));
         if (weather.flags.w == WEATHER_DEBUG_MARCH_STEPS)
             radiance = weatherHeat(float(sky.marchSteps) / max(weather.cloudQuality.x * 4.0, 1.0)) * weather.fog.w;

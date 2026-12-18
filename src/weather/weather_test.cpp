@@ -7,6 +7,7 @@
 
 #include "weather/astronomy.h"
 #include "weather/atmosphere_model.h"
+#include "weather/spectral.h"
 #include "weather/cloud_optics.h"
 #include "weather/hydrology.h"
 #include "weather/weather_params.h"
@@ -133,6 +134,56 @@ int runWeatherTest() {
         const glm::vec3 high = transmittanceToSpace(10000.0f, std::sin(2.0f * 3.14159f / 180.0f), 2.0f);
         c.check(high.z / high.x > low.z / low.x, "sunset light at 10 km is whiter than at 1 km", fmt("b/r 1km %.3f 10km %.3f", low.z / low.x, high.z / high.x));
         const glm::vec2 morning = solarPosition(7.0f, 45.0f), noonPos = solarPosition(12.0f, 45.0f);
+        // --- atmosphere overhaul (2026-12-02): spectral model, cloud layers ----------------------------
+        {
+            std::array<float, spectral::kCount> ones{};
+            ones.fill(1.0f);
+            const glm::vec3 white = spectral::sunlightColour(ones);
+            c.check(std::abs(white.x - 1.0f) < 1e-4f && std::abs(white.y - 1.0f) < 1e-4f && std::abs(white.z - 1.0f) < 1e-4f,
+                    "spectral: unattenuated sunlight keeps the sun's white", fmt("%.5f %.5f %.5f", white.x, white.y, white.z));
+            const spectral::EffectiveCoefficients air = spectral::effectiveCoefficients(2.0f);
+            // Band averages, not 680/550/440 nm values: the sRGB red band peaks near 600 nm (R ~1.0e-5 /m, not 5.8e-6).
+            c.check(air.rayleigh.z > 1.8f * air.rayleigh.y && air.rayleigh.y > 1.3f * air.rayleigh.x && air.rayleigh.x > 8e-6f &&
+                        air.rayleigh.x < 1.3e-5f && air.mieScattering.z > air.mieScattering.x,
+                    "spectral: effective Rayleigh per band (red band ~600 nm), aerosols Angstrom (blue > red)",
+                    fmt("R %.2e %.2e %.2e", air.rayleigh.x, air.rayleigh.y, air.rayleigh.z));
+            c.check(std::max(air.ozone.x, air.ozone.y) > 5.0f * air.ozone.z, "spectral: ozone absorbs in the Chappuis band (red / green), little in blue",
+                    fmt("O3 %.2e %.2e %.2e", air.ozone.x, air.ozone.y, air.ozone.z));
+            // The low sun through the spectral model is orange, not the 3-wavelength model's deep red
+            // (ATMOSPHERE_OVERHAUL_REPORT.md sec. 2: green/red 0.28 at 1 deg, 3-wavelength 0.17).
+            const glm::vec3 low1 = transmittanceToSpace(1.0f, std::sin(1.0f * 3.14159265f / 180.0f), 2.5f);
+            const float gr = low1.y / std::max(low1.x, 1e-9f);
+            c.check(gr > 0.2f && gr < 0.4f && low1.z < 0.05f * low1.x, "spectral: sunlight 1 deg above the horizon is orange (g/r 0.2-0.4)",
+                    fmt("g/r %.3f b/r %.4f", gr, low1.z / std::max(low1.x, 1e-9f)));
+        }
+        {
+            WeatherSystem ws;
+            WeatherParams p = presetParams(WeatherPreset::TwilightDeck);
+            ws.setParams(p);
+            ws.update(0.016f);
+            const WeatherFrame& f = ws.frame();
+            bool sorted = f.cloudLayerCount == 2;
+            for (int i = 1; i < f.cloudLayerCount; ++i) sorted = sorted && f.cloudLayers[i].base >= f.cloudLayers[i - 1].top + 199.0f;
+            c.check(sorted, "layers: twilight deck = 2 sorted, separated water layers", fmt("%d layers", f.cloudLayerCount));
+            c.check(f.cloudLayers[0].stretch > 3.0f && f.cloudLayers[0].undulation > 200.0f && std::abs(glm::length(f.cloudLayers[0].bandAxis) - 1.0f) < 1e-4f,
+                    "layers: primary layer elongated along a unit band axis with rolls");
+            p.cirrus = 0.3f;
+            p.midBase = 1000.0f; // overlapping request: pushed above the primary layer
+            ws.setParams(p);
+            ws.update(0.016f);
+            const WeatherFrame& g = ws.frame();
+            c.check(g.cloudLayerCount == 3 && g.cloudLayers[2].ice && g.cloudLayers[1].base >= g.cloudLayers[0].top + 199.0f &&
+                        g.cloudLayers[2].base >= g.cloudLayers[1].top + 299.0f,
+                    "layers: overlapping requests are separated, cirrus is an ice layer on top");
+            const glm::vec2 w0 = windAtAltitude(p, 0.0f), w5 = windAtAltitude(p, 5000.0f), w9 = windAtAltitude(p, 9000.0f);
+            c.check(std::abs(glm::length(w0) - p.windSpeed) < 1e-3f && std::abs(glm::length(w5) - p.windAloftSpeed) < 1e-3f && glm::length(w9) > glm::length(w5),
+                    "wind: ground wind at 0 m, wind aloft at 5 km, stronger towards the tropopause");
+            c.check(g.cloudLayers[0].shear > 0.0f && g.cloudLayers[0].shear <= 0.8f, "wind: shear tilts the primary layer's columns (capped)");
+            bool keys = false;
+            for (size_t i = 0; i < WeatherParams::kFieldCount; ++i)
+                if (fieldName(i) && std::string(fieldName(i)) == "deck_edge") keys = true;
+            c.check(keys && fieldName(WeatherParams::kFieldCount - 1) != nullptr, "params: the new layer keys are named (preset files)");
+        }
         c.check(morning.y > 45.0f && morning.y < 135.0f && std::abs(noonPos.y - 180.0f) < 0.5f && std::abs(noonPos.x - 45.0f) < 0.5f,
                 "sun path: east in the morning, south at noon at 45 deg", fmt("morning az %.1f, noon el %.1f az %.1f", morning.y, noonPos.x, noonPos.y));
     }

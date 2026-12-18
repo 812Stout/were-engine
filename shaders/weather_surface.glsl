@@ -432,4 +432,21 @@ void applyWeatherSurface(vec3 position, vec3 Ng, inout vec3 N, inout vec3 baseCo
     baseColor = mix(vec3(0.0), baseColor, greaterThanEqual(baseColor, vec3(0.0)));
 }
 
+// Sky visibility for the rasterizer, which has no sky occlusion: the share of five points around
+// the surface (centre and 1.5 m away, lifted 10 cm off it along the normal) that lie under the open
+// sky according to the hydrology grid's top surfaces, with a floor of 0.25 for light reaching
+// covered places through openings. A coarse approximation (the path tracer traces the real
+// occlusion); without it the full sky dome lit the inside of arcades blue.
+float weatherSkyVisibility(vec3 p, vec3 n) {
+    if (!hydroValid()) return 1.0;
+    float ws = weather.cameraPosition.w;
+    vec3 base = p + n * (0.1 * ws);
+    float open = hydroOpenSky(base) ? 1.0 : 0.0;
+    open += hydroOpenSky(base + vec3(1.5, 0.0, 0.0) * ws) ? 1.0 : 0.0;
+    open += hydroOpenSky(base - vec3(1.5, 0.0, 0.0) * ws) ? 1.0 : 0.0;
+    open += hydroOpenSky(base + vec3(0.0, 0.0, 1.5) * ws) ? 1.0 : 0.0;
+    open += hydroOpenSky(base - vec3(0.0, 0.0, 1.5) * ws) ? 1.0 : 0.0;
+    return mix(0.25, 1.0, open / 5.0);
+}
+
 #endif // WEATHER_SURFACE_GLSL

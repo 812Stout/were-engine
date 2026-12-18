@@ -1,0 +1,15 @@
+GPU test report: bistroA_glass_on
+[20:32:11] Command: "<were>\build\release\bin\sponza_renderer.exe" --scene <projects>\Bistro_v5_2\BistroExterior.fbx --render-mode pt --denoiser dlss-rr --vsync 1 --validation --look-at 10.83 2.46 9.49 12.05 2.25 6.76 --settings "<temp>\gputest\test_settings.ini"
+[20:32:11] Started PID 4396, planned duration 600 s
+[20:32:15] BREADCRUMBS: [    3.754] [INFO ] [gpu     ] [main] GPU breadcrumbs enabled: every pass marks its start and completion in host memory (192 zones per frame, 2 frames); a GPU hang report names the pass the GPU stopped in
+[20:32:15] Compile guard: [    3.824] [ERROR] [rt      ] [main] shader execution reordering is off on driver 621.24: compiling the SER path tracing pipeline was recorded as 'crashed' on 2026-11-16_18:10:43 (check process exit code 0xc0000005, reported 'compiling pathtrace_ser.rgen.spv'; its log: <were>\build\release\bin\sponza_renderer.rt-probe.log). Start with --rt-compat-reset to check again (for example after a driver update).  (rt_compile_guard.cpp:356)
+[20:41:42] Screen captured: <temp>\gputest\bistroA_glass_on_screen.png
+[20:42:12] Planned duration reached; closing the window normally
+[20:42:13] Engine exit code 0 after 602 s
+[20:42:13] TRAIL samples: 291; frame avg 0.0-91.7 ms; GPU 0.0-27.8 ms; worst submit-to-present 4782 ms
+[20:42:13] Compile guard findings: 1
+[20:42:13] Warnings: 2
+  [    0.005] [WARN ] [app     ] [main] The previous run did not shut down (crash, system hang or power loss). Its log was kept: <were>\build\release\bin\sponza_renderer.crash-20261116-203211.log  (main.cpp:550)
+  [   14.679] [WARN ] [gpu     ] [main] A frame took 4.78 s to submit and present (GPU overloaded, or memory being paged). Windows resets the graphics driver when one GPU job runs for about 2 s.  (application.cpp:293)
+[20:42:13] Windows System errors / display events since start: 0; WER GPU or engine reports: 0
+[20:42:13] RESULT: completed the planned duration with no abnormal signs

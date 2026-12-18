@@ -1,7 +1,7 @@
 // FBX scene loading with OpenFBX, producing the same scene::Scene the glTF loader does.
 //
 // Written for the Amazon Lumberyard Bistro (Bistro_v5_2): metal-rough PBR textures as DDS files
-// (BaseColor with opacity in alpha, Specular = occlusion / roughness / metalness in R / G / B,
+// (BaseColor with opacity in alpha, Specular = unused / roughness / metalness in R / G / B,
 // DirectX normal maps, Emissive), centimetre units. Conversions:
 //   units        FBX UnitScaleFactor (centimetres per unit) -> metres
 //   up axis      the GlobalSettings up axis -> +Y
@@ -280,9 +280,11 @@ std::unique_ptr<Scene> loadFbxScene(const std::filesystem::path& path, const Sce
         material.baseColorFactor = base.empty() ? glm::vec4(diffuse.r, diffuse.g, diffuse.b, 1.0f) : glm::vec4(1.0f);
         material.baseColorTexture = textureFor(base, true, false);
         material.normalTexture = textureFor(normal, false, true);
-        // Specular texture: R occlusion, G roughness, B metalness (glTF metallic-roughness layout).
+        // Specular texture: G roughness, B metalness (glTF metallic-roughness layout). Its R channel
+        // is not occlusion: it is 0 in all 201 Bistro specular maps (measured 2026-12-09), which as
+        // AO removed all ambient and environment light from the rasterized Bistro. No occlusion map.
         material.metallicRoughnessTexture = textureFor(specular, false, false);
-        material.occlusionTexture = material.metallicRoughnessTexture;
+        material.occlusionTexture = -1;
         if (specular.empty()) {
             material.metallicFactor = 0.0f;
             material.roughnessFactor = 0.8f;

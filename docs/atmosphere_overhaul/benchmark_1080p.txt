@@ -1,0 +1,5 @@
+low frame 7.552 ms (132 fps) | Cloud Shadow Map=0.112 Sky Cube Face=0.950 Sky View=3.679 Sky-View LUT=0.001 Weather Maps=0.413 Weather Prepare=2.386 
+medium frame 18.130 ms (55 fps) | Cloud Shadow Map=0.112 Sky Cube Face=1.452 Sky View=14.007 Sky-View LUT=0.001 Weather Maps=0.401 Weather Prepare=2.915 
+high frame 20.463 ms (49 fps) | Cloud Shadow Map=0.133 Sky Cube Face=1.821 Sky View=15.718 Sky-View LUT=0.001 Weather Maps=0.440 Weather Prepare=3.350 
+ultra frame 33.996 ms (29 fps) | Cloud Shadow Map=0.129 Sky Cube Face=1.704 Sky View=28.112 Sky-View LUT=0.001 Weather Maps=0.399 Weather Prepare=3.765 
+reference frame 140.971 ms (7 fps) | Cloud Shadow Map=0.116 Sky Cube Face=2.002 Sky View=136.033 Sky-View LUT=0.001 Weather Maps=0.405 Weather Prepare=3.621 

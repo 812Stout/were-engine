@@ -26,6 +26,7 @@ struct TonemapParams {
     // Night vision (perceptual, applied after the radiometry): 0 = off, else the luminance (cd/m^2) of
     // one renderer unit of radiance (5333) - the mesopic / scotopic response needs absolute luminance.
     float nightVisionCdPerUnit = 0.0f;
+    bool opticsInput = false; // read the camera optics' image instead of the HDR target
 };
 
 class PostProcess {
@@ -41,6 +42,8 @@ public:
     // Points the passes at their inputs. Call after the inputs were (re)created, with the
     // device idle.
     void setInputs(VkImageView hdr, VkImageView ldr, VkImageView shadowArray, VkSampler shadowSampler);
+    // The image TonemapParams::opticsInput selects instead of the HDR target (camera_optics.h).
+    void setOpticsInput(VkImageView optics);
 
     static constexpr VkFormat kLdrFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -63,6 +66,7 @@ private:
     VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
     VkDescriptorPool m_pool = VK_NULL_HANDLE;
     VkDescriptorSet m_hdrSet = VK_NULL_HANDLE;
+    VkDescriptorSet m_opticsSet = VK_NULL_HANDLE;
     VkDescriptorSet m_ldrSet = VK_NULL_HANDLE;
     VkDescriptorSet m_shadowSet = VK_NULL_HANDLE;
 

@@ -38,7 +38,7 @@ void reportGpuHang(const char* context, bool deviceLost = true);
 void enableDeviceFaultReports(VkDevice device, bool enabled);
 // vkDeviceWaitIdle for teardown code (destructors, shutdown): a device loss first seen here takes
 // the same exit as any other (throwVkError: report, exit code 70) instead of going on to destroy
-// objects - through a lost device, which crashed the NVIDIA driver on
+// objects - and release DLSS / NGX - through a lost device, which crashed the NVIDIA driver on
 // 2026-11-15. Other failures are logged, never thrown (callers may run during unwinding).
 void waitIdleForShutdown(VkDevice device, const char* what);
 // Extra text for every GPU hang report (the renderer's GPU breadcrumbs: gpu_breadcrumbs.h). Must read

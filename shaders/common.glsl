@@ -38,6 +38,7 @@ layout(set = 0, binding = 0, std140) uniform FrameData {
     // the shadows); this is the other one, unshadowed (rgb = irradiance at normal incidence, 0 = none).
     vec4 secondLightDirection;
     vec4 secondLightColor;
+    mat4 prevViewProj;        // last frame's viewProj (motion vectors); equals viewProj after a history reset
     PointLight lights[MAX_POINT_LIGHTS];
 } frame;
 
@@ -48,6 +49,11 @@ const uint FRAME_FLAG_RT_SHADOWS = 8u;       // sun visibility from ray queries 
 const uint FRAME_FLAG_SHADOW_COMPARE = 16u;  // split screen: shadow maps left of rtParams.y, ray traced right
 const uint FRAME_FLAG_POM = 32u;             // parallax occlusion mapping for materials with a height map
 const uint FRAME_FLAG_POM_SELF_SHADOW = 64u;
+// Hybrid stage 2: opaque surfaces leave out the ambient (sky / environment) term; the indirect
+// resolve adds it from the G-buffer together with SSILVB and SSR (ssl_resolve.comp). Only draws
+// whose push constant word 1 has SCENE_DRAW_DEFER_AMBIENT set (the opaque pass) do so.
+const uint FRAME_FLAG_DEFERRED_AMBIENT = 128u;
+const uint SCENE_DRAW_DEFER_AMBIENT = 1u;
 
 struct Material {
     vec4 baseColorFactor;
@@ -100,7 +106,7 @@ layout(set = 1, binding = 1, std430) readonly buffer DrawBuffer {
 #ifndef CUSTOM_PUSH_CONSTANTS
 layout(push_constant) uniform PushConstants {
     uint drawIndex;
-    uint cascadeIndex; // shadow passes only
+    uint cascadeIndex; // shadow passes: the cascade; scene passes: SCENE_DRAW_* flags
 } pc;
 #endif
 

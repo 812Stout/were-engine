@@ -267,7 +267,7 @@ void Application::qualityBenchFinish() {
     const gfx::GpuMemoryStats memory = m_context.queryMemoryStats();
     const double n = std::max(q.metricCount, 1);
     std::string passes;
-    for (const char* name : {"Path Tracing", "Ray Dispatch", "Denoise Temporal", "Denoise Variance",
+    for (const char* name : {"Path Tracing", "Ray Dispatch", "DLSS Ray Reconstruction", "Denoise Temporal", "Denoise Variance",
                              "Denoise Composite", "TAA"}) {
         const auto it = q.passes.find(name);
         if (it == q.passes.end() || it->second.second == 0) continue;

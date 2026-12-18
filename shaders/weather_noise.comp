@@ -5,6 +5,9 @@
 //   mode 0  shape  128^3: R Perlin-Worley (60 % Worley fBm: rounded billows, 40 % Perlin fBm:
 //                         irregularity), G/B/A Worley fBm at 4 / 8 / 16 cells per tile
 //   mode 1  detail  32^3: R/G/B Worley fBm at 2 / 4 / 8 cells per tile
+//   mode 2  warp    64^3: R/G/B three independent Perlin fBm fields (period 2, 4 octaves), standardised:
+//                         the vector noise that domain-warps the cloud shape and undulates the bases of
+//                         stratiform decks (clouds.glsl; added 2026-12-02)
 // Every channel is standardised to mean 0.5, standard deviation 0.2 (statistics of this exact
 // generator, measured with tools/weather_preview), so density thresholds map to known fill
 // fractions. (Unstandardised, the classic folded Perlin-Worley sits at 0.9-1.0 almost everywhere
@@ -14,6 +17,7 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 11, rgba8) uniform writeonly image3D shapeOut;
 layout(set = 0, binding = 12, rgba8) uniform writeonly image3D detailOut;
+layout(set = 0, binding = 40, rgba8) uniform writeonly image3D warpOut;
 
 layout(push_constant) uniform Push {
     uint mode;
@@ -98,6 +102,12 @@ void main() {
         // 0.144 = std of the blend of two independent std-0.2 fields (0.6 / 0.4 weights).
         float perlinWorley = clamp(0.5 + (0.6 * worleyLow + 0.4 * perlin - 0.5) / 0.144 * 0.2, 0.0, 1.0);
         imageStore(shapeOut, voxel, vec4(perlinWorley, worleyLow, standardWorley(worleyFbm(p, 8)), standardWorley(worleyFbm(p, 16))));
+    } else if (push.mode == 2u) {
+        ivec3 size = imageSize(warpOut);
+        if (any(greaterThanEqual(voxel, size))) return;
+        vec3 p = (vec3(voxel) + 0.5) / vec3(size);
+        vec3 w = vec3(perlinFbm(p, 2, 4), perlinFbm(p.yzx + vec3(0.31, 0.57, 0.11), 2, 4), perlinFbm(p.zxy + vec3(0.73, 0.19, 0.47), 2, 4));
+        imageStore(warpOut, voxel, vec4(clamp(0.5 + w / 0.136 * 0.15, 0.0, 1.0), 1.0));
     } else {
         ivec3 size = imageSize(detailOut);
         if (any(greaterThanEqual(voxel, size))) return;

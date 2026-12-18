@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// Camera ray march through every fire volume: blackbody emission, absorption, sun scattering with
+// multiple-scattering octaves, sky and fire light from the light grid, and the optical path
+// difference of the hot air (heat haze). Overlapping volumes add up. Steps adapt to the medium:
+// empty regions are crossed a grid cell (or a NanoVDB node) at a time, dense ones at a fraction of
+// a voxel. Never more than quality.x steps.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "fire_common.glsl"
+#include "fire_field.glsl"
+#include "fire_screen.glsl"
+layout(set = FIRE_SET, binding = 6) uniform sampler3D fireLight[FIRE_MAX_VOLUMES];
+layout(set = FIRE_SET, binding = 15, rgba16f) uniform writeonly image2D colorImage;
+layout(set = FIRE_SET, binding = 16, rgba16f) uniform writeonly image2D infoImage;
+
+// Sunlight scattered towards the viewer per unit of irradiance, from the transmittance towards the
+// sun: octaves of decreasing extinction and anisotropy (Wrenninge et al. 2013).
+float sunScatter(float transmittance, float cosTheta, float g, float strength) {
+    float sum = 0.0, a = 1.0, c = 1.0, e = 1.0;
+    for (int n = 0; n < 4; ++n) {
+        sum += a * pow(max(transmittance, 1e-5), c) * mix(firePhase(cosTheta, g * e), firePhase(cosTheta, -0.25 * e), 0.2);
+        a *= 0.6 * strength;
+        c *= 0.5;
+        e *= 0.5;
+    }
+    return transmittance > 0.0 ? sum : 0.0;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(fire.rect.xy);
+    if (any(greaterThanEqual(pixel, ivec2(fire.rect.zw)))) return;
+    uint frameIndex = fire.counts.z;
+    int divisor = int(fire.control.w);
+    // At half resolution the sampled output pixel rotates through the 2 x 2 block.
+    ivec2 output_ = pixel * divisor + (divisor > 1 ? ivec2(int(frameIndex) & 1, (int(frameIndex) >> 1) & 1) : ivec2(0));
+    vec3 origin = fire.cameraPosition.xyz;
+    vec3 direction = fireCameraRay((vec2(output_) + 0.5) / fire.resolution.xy);
+    float scene = fireSceneDistance(output_);
+
+    uint count = min(fire.counts.x, uint(FIRE_MAX_VOLUMES));
+    float enter[FIRE_MAX_VOLUMES], leave[FIRE_MAX_VOLUMES];
+    float tStart = scene, tEnd = 0.0, length_ = 0.0;
+    for (uint v = 0u; v < count; ++v) {
+        if (!fireIntersect(v, origin, direction, scene, enter[v], leave[v])) {
+            enter[v] = 1e30;
+            leave[v] = -1.0;
+            continue;
+        }
+        tStart = min(tStart, enter[v]);
+        tEnd = max(tEnd, leave[v]);
+        length_ += leave[v] - enter[v];
+    }
+    if (tEnd <= tStart) {
+        imageStore(colorImage, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(infoImage, pixel, vec4(0.0, 0.0, scene, 0.0));
+        return;
+    }
+    // Interleaved gradient noise (Jimenez 2014), a new pattern every frame.
+    vec2 q = vec2(pixel) + 5.588238 * float(frameIndex % 64u);
+    float jitter = fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+
+    int maxSteps = clamp(int(fire.quality.x), 8, 1024);
+    float minStep = length_ / float(maxSteps);
+    float cosSun = dot(direction, fire.sunDirection.xyz);
+
+    vec3 L = vec3(0.0);
+    float T = 1.0, opd = 0.0, distanceSum = 0.0, distanceWeight = 0.0, hazeSum = 0.0, hazeWeight = 0.0, volume = 0.0, best = 0.0;
+    float t = tStart;
+    bool first = true;
+    for (int i = 0; i < maxSteps + 16 && t < tEnd && T > 0.002; ++i) {
+        float next = 1e30, step_ = 1e30, sigma = 0.0, haze = 0.0;
+        vec3 source = vec3(0.0);
+        bool inside = false;
+        vec3 p = origin + direction * t;
+        uint here = 0u;
+        for (uint v = 0u; v < count; ++v) {
+            if (t < enter[v]) {
+                if (leave[v] > 0.0) next = min(next, enter[v]);
+                continue;
+            }
+            if (t >= leave[v]) continue;
+            inside = true;
+            vec3 box = (fire.volumes[v].worldToBox * vec4(p, 1.0)).xyz;
+            float empty;
+            FireSample s = fireFieldSample(v, p, empty);
+            float extinction = s.soot + s.smoke;
+            float coarse = textureLod(fireMedium[nonuniformEXT(v)], box, 0.0).a;
+            float voxel = fire.volumes[v].extent.w * fire.quality.y, cell = fire.volumes[v].aabbMin.w;
+            if (extinction > 1e-4 || coarse > 1e-4) {
+                // Inside: never more than 0.15 optical depths per step, half to two steps long.
+                step_ = min(step_, clamp(0.15 / max(extinction, 1e-4), 0.5 * voxel, 2.0 * voxel));
+            } else {
+                step_ = min(step_, max(0.9 * cell, empty));
+            }
+            vec4 light = textureLod(fireLight[nonuniformEXT(v)], box, 0.0);
+            vec3 scattering = s.smoke * fire.volumes[v].albedo.rgb;
+            source += s.emission;
+            source += scattering * (light.rgb + fire.sunColor.rgb * sunScatter(light.a, cosSun, fire.volumes[v].albedo.w, fire.volumes[v].look.x));
+            sigma += extinction;
+            // Refractivity of air relative to the ambient air (Gladstone-Dale: n - 1 ~ 1 / T).
+            float ambient = fire.volumes[v].temperature.z;
+            haze += 2.77e-4 * (293.0 / max(s.kelvin, 150.0) - 293.0 / ambient) * fire.volumes[v].look.y;
+            here = v + 1u;
+        }
+        if (!inside) {
+            if (next >= tEnd) break;
+            t = next + 1e-4 * (1.0 + next);
+            first = true;
+            continue;
+        }
+        step_ = min(max(step_, minStep), tEnd - t);
+        if (first) { // random offset of the sample pattern: turns banding into noise
+            first = false;
+            float advance = step_ * jitter;
+            if (advance > 0.0 && sigma <= 0.0) {
+                t += max(advance, 1e-5);
+                continue;
+            }
+            step_ = max(step_ * max(jitter, 0.05), 1e-5);
+        }
+        float a = exp(-sigma * step_);
+        vec3 slab = sigma > 1e-5 ? source * (1.0 - a) / sigma : source * step_;
+        L += T * slab;
+        float w = T * (1.0 - a) + min(fireLuminance(T * slab), 1.0);
+        distanceSum += w * t;
+        distanceWeight += w;
+        opd += haze * step_;
+        hazeSum += abs(haze) * step_ * t;
+        hazeWeight += abs(haze) * step_;
+        if (w > best) {
+            best = w;
+            volume = float(here);
+        }
+        T *= a;
+        t += max(step_, 1e-5);
+    }
+    float fireDistance_ = distanceWeight > 1e-4 ? distanceSum / distanceWeight : hazeWeight > 1e-9 ? hazeSum / hazeWeight : 0.5 * (tStart + tEnd);
+    if (volume == 0.0 && hazeWeight > 1e-9) volume = 1.0;
+    vec4 color = vec4(min(L, vec3(60000.0)), clamp(T, 0.0, 1.0));
+    if (any(isnan(color)) || any(isinf(color))) color = vec4(0.0, 0.0, 0.0, 1.0);
+    if (isnan(opd) || isinf(opd)) opd = 0.0;
+    imageStore(colorImage, pixel, color);
+    imageStore(infoImage, pixel, vec4(clamp(opd * 1e4, -60000.0, 60000.0), min(fireDistance_, FIRE_FAR), scene, volume));
+}

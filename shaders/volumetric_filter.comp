@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Depth-aware a-trous filter of the accumulated light (the history itself stays unfiltered). It stops at
+// surfaces of another distance and at the edges of the shafts, and narrows as the history grows.
+#include "volumetric_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 3, binding = 9, rgba16f) uniform readonly image2D accumulated;
+layout(set = 3, binding = 10, rgba16f) uniform readonly image2D info;
+layout(set = 3, binding = 11, rgba16f) uniform image2D filterA;
+layout(set = 3, binding = 12, rgba16f) uniform image2D filterB;
+layout(push_constant) uniform Push {
+    uint index; // of this pass: odd ones read A and write B
+    uint unused;
+} push;
+
+vec4 source(ivec2 p) {
+    return push.index == 0u ? imageLoad(accumulated, p) : (push.index & 1u) == 1u ? imageLoad(filterA, p) : imageLoad(filterB, p);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = ivec2(vol.resolution.zw);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec4 centre = source(pixel);
+    vec4 here = imageLoad(info, pixel);
+    int stride = 1 << int(push.index);
+    // Spread of the closest ring: the noise that is left.
+    float mean = 0.0, square = 0.0;
+    for (int k = 0; k < 9; ++k) {
+        float l = volLuminance(source(clamp(pixel + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), size - 1)).rgb);
+        mean += l / 9.0;
+        square += l * l / 9.0;
+    }
+    float noise = sqrt(max(square - mean * mean, 0.0));
+    float tolerance = mix(3.0, 1.0, clamp(here.w / 12.0, 0.0, 1.0)) * noise + 0.01 * abs(mean) + 1e-4;
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    const float kernel[3] = float[3](0.375, 0.25, 0.0625);
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            ivec2 q = pixel + ivec2(x, y) * stride;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+            vec4 c = source(q);
+            float t = imageLoad(info, q).x;
+            float w = kernel[abs(x)] * kernel[abs(y)];
+            w *= exp(-abs(t - here.x) / (0.08 * max(min(t, here.x), vol.cameraPosition.w)));
+            w *= exp(-abs(volLuminance(c.rgb) - mean) / tolerance);
+            sum += c * w;
+            total += w;
+        }
+    vec4 result = total > 1e-4 ? sum / total : centre;
+    if ((push.index & 1u) == 0u) imageStore(filterA, pixel, result);
+    else imageStore(filterB, pixel, result);
+}

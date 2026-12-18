@@ -1,0 +1,176 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Screen-Space Indirect Lighting with Visibility Bitmask (Therrien, Levesque, Gilet 2023), at half
+// resolution. For each pixel, a few screen-space slices through the view vector; in each slice the
+// hemisphere around the projected normal is split into 32 angular sectors (one bit each). Every
+// depth sample is treated as a slab of finite thickness (front face at the sample, back face
+// 'thickness' further from the camera) and occludes the sectors between its front and back
+// angles - unlike horizon-based methods, thin occluders do not hide everything behind them.
+// Sectors a sample newly occludes receive its radiance (last frame's lit image, reprojected):
+// near-field one-bounce indirect light, multi-bounce over frames. Sectors no sample occludes are
+// open to the sky / far field: their cosine-weighted share is the directional ambient occlusion,
+// their mean direction the bent normal the resolve looks the sky up with.
+//
+// Output A: rgb = near-field indirect irradiance / pi (cosine-weighted mean incoming radiance from
+//           the occluded sectors, pre-exposed), a = cosine-weighted visibility of the open sectors.
+// Output B: rg = octahedral world-space bent normal, b = 1 (valid surface), a unused.
+
+#include "ssl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = SSL_SET, binding = 9, rgba16f) uniform writeonly image2D outA;
+layout(set = SSL_SET, binding = 10, rgba16f) uniform writeonly image2D outB;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+
+// Bits [floor(a * 32), ceil(b * 32)) of the sector mask; a, b in [0, 1].
+uint sectorBits(float a, float b) {
+    uint start = uint(clamp(a * 32.0, 0.0, 31.0));
+    uint count = uint(clamp(ceil((b - a) * 32.0), 0.0, 32.0 - float(start)));
+    if (count == 0u) return 0u;
+    uint bits = count >= 32u ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    return bits << start;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 halfSize = ivec2(ssl.halfScreen.xy);
+    if (any(greaterThanEqual(q, halfSize))) return;
+    ivec2 fullSize = ivec2(ssl.screen.xy);
+    ivec2 p = min(q * 2, fullSize - 1); // the full-resolution pixel this one stands for
+    vec2 uv = (vec2(p) + 0.5) * ssl.screen.zw;
+
+    float depth = texelFetch(sslDepth, p, 0).r;
+    if (depth >= 1.0) {
+        imageStore(outA, q, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(outB, q, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    vec3 P = viewPositionAt(uv, depth);
+    vec3 V = normalize(-P);
+    vec3 Nw = decodeOctahedral(texelFetch(sslNormal, p, 0).xy); // shading normal (normal mapped)
+    // The horizon is traced against the geometric normal, reconstructed from depth (the neighbour
+    // with the smaller depth step on each axis, so silhouettes do not bend it): with the normal
+    // mapped one, flat neighbouring texels of the same surface would occlude wherever the bump
+    // tilts away from them (texture-patterned self-occlusion). The normal map's detail is carried
+    // over to the bent normal at the end.
+    vec3 N;
+    {
+        ivec2 px1 = min(p + ivec2(1, 0), fullSize - 1), px0 = max(p - ivec2(1, 0), ivec2(0));
+        ivec2 py1 = min(p + ivec2(0, 1), fullSize - 1), py0 = max(p - ivec2(0, 1), ivec2(0));
+        vec3 xa = viewPositionAt((vec2(px1) + 0.5) * ssl.screen.zw, texelFetch(sslDepth, px1, 0).r) - P;
+        vec3 xb = P - viewPositionAt((vec2(px0) + 0.5) * ssl.screen.zw, texelFetch(sslDepth, px0, 0).r);
+        vec3 ya = viewPositionAt((vec2(py1) + 0.5) * ssl.screen.zw, texelFetch(sslDepth, py1, 0).r) - P;
+        vec3 yb = P - viewPositionAt((vec2(py0) + 0.5) * ssl.screen.zw, texelFetch(sslDepth, py0, 0).r);
+        vec3 dx = abs(xa.z) < abs(xb.z) ? xa : xb;
+        vec3 dy = abs(ya.z) < abs(yb.z) ? ya : yb;
+        N = cross(dy, dx);
+        vec3 Ns = normalize(mat3(ssl.view) * Nw);
+        N = length(N) > 1e-12 ? normalize(N) : Ns;
+        if (dot(N, Ns) < 0.0) N = -N;
+        if (dot(N, V) < 0.0) N = Ns; // reconstruction failed (grazing / thin geometry)
+    }
+    vec3 Ngw = normalize(mat3(ssl.invView) * N); // geometric normal, world space
+
+    float radius = ssl.gi.x;
+    float thickness = ssl.gi.y;
+    int steps = int(ssl.gi.z);
+    int slices = int(ssl.gi.w);
+    float maxLum = ssl.gi2.y;
+    // Gather radius in full-resolution pixels at this depth.
+    float radiusPx = radius * ssl.proj[1][1] * 0.5 * ssl.screen.y / max(-P.z, 1e-3);
+    radiusPx = clamp(radiusPx, float(steps) * 1.5, ssl.gi2.z);
+
+    float sliceNoise = sslNoise(vec2(q), 0u);
+    float stepNoise = sslNoise(vec2(q), 1u);
+
+    vec3 indirect = vec3(0.0);
+    float visibility = 0.0;
+    vec3 bent = vec3(0.0);
+    float weightSum = 0.0;
+
+    for (int s = 0; s < slices; ++s) {
+        float phi = PI * (float(s) + sliceNoise) / float(slices);
+        vec2 dir = vec2(cos(phi), sin(phi)); // screen direction (pixels)
+        // Slice plane: through the camera, P and the screen line; D = in-plane direction
+        // perpendicular to V (numerically, so it is independent of axis conventions).
+        vec3 Pd = viewPositionAt(uv + dir * ssl.screen.zw, depth);
+        vec3 D = Pd - P;
+        D = normalize(D - dot(D, V) * V);
+        vec3 axis = normalize(cross(D, V));
+        vec3 projN = N - axis * dot(N, axis);
+        float projLen = length(projN);
+        if (projLen < 1e-4) continue;
+        float n = atan(dot(projN, D), dot(projN, V)); // projected normal angle from V towards D
+
+        uint occlusion = 0u;
+        vec3 sliceLight = vec3(0.0);
+        for (int side = 0; side < 2; ++side) {
+            float sgn = side == 0 ? 1.0 : -1.0;
+            for (int i = 0; i < steps; ++i) {
+                float t = (float(i) + stepNoise) / float(steps);
+                float offset = t * t * radiusPx + 1.5;
+                vec2 sampleUv = uv + sgn * dir * offset * ssl.screen.zw;
+                if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) break;
+                ivec2 sp = ivec2(sampleUv * ssl.screen.xy);
+                float sd = texelFetch(sslDepth, sp, 0).r;
+                if (sd >= 1.0) continue; // sky: occludes nothing
+                vec3 Ps = viewPositionAt((vec2(sp) + 0.5) * ssl.screen.zw, sd);
+                vec3 delta = Ps - P;
+                float dist = length(delta);
+                if (dist < 1e-4 || dist > radius) continue;
+                vec3 hf = delta / dist;
+                vec3 hb = normalize(delta - V * thickness);
+                float tf = (atan(dot(hf, D), dot(hf, V)) - n) / PI + 0.5;
+                float tb = (atan(dot(hb, D), dot(hb, V)) - n) / PI + 0.5;
+                float a = clamp(min(tf, tb), 0.0, 1.0);
+                float b = clamp(max(tf, tb), 0.0, 1.0);
+                uint bits = sectorBits(a, b);
+                uint fresh = bits & ~occlusion;
+                occlusion |= bits;
+                if (fresh == 0u) continue;
+                vec3 L;
+                if (!previousRadiance((vec2(sp) + 0.5) * ssl.screen.zw, L)) continue;
+                // Only the side of the sample facing this pixel emits towards it.
+                vec3 Ns = normalize(mat3(ssl.view) * decodeOctahedral(texelFetch(sslNormal, sp, 0).xy));
+                float facing = clamp(dot(Ns, -hf) * 4.0, 0.0, 1.0);
+                float lum = sslLuminance(L);
+                if (lum > maxLum) L *= maxLum / lum; // fireflies and runaway feedback
+                // Cosine-weighted share of the fresh sectors: their count times the cosine at the
+                // interval's middle, normalised so that a fully occluded slice weighs 1.
+                float share = float(bitCount(fresh)) / 32.0;
+                float cosMid = cos((0.5 * (a + b) - 0.5) * PI);
+                sliceLight += L * (share * cosMid * HALF_PI * facing);
+            }
+        }
+        // Open sectors: visibility and bent direction (exact per sector).
+        float sliceVis = 0.0;
+        vec3 sliceBent = vec3(0.0);
+        for (uint k = 0u; k < 32u; ++k) {
+            if ((occlusion & (1u << k)) != 0u) continue;
+            float alpha = ((float(k) + 0.5) / 32.0 - 0.5) * PI; // angle from the projected normal
+            float w = cos(alpha) * (PI / 32.0) * 0.5;
+            float theta = n + alpha;
+            sliceVis += w;
+            sliceBent += (cos(theta) * V + sin(theta) * D) * w;
+        }
+        indirect += sliceLight * projLen;
+        visibility += sliceVis * projLen;
+        bent += sliceBent;
+        weightSum += projLen;
+    }
+    if (weightSum > 0.0) {
+        indirect /= weightSum;
+        visibility /= weightSum;
+    } else {
+        visibility = 1.0;
+    }
+    vec3 bentWorld = length(bent) > 1e-4 ? normalize(mat3(ssl.invView) * bent) : Ngw;
+    bentWorld = normalize(bentWorld + (Nw - Ngw)); // the normal map's detail
+    // Keep the bent normal in the normal's hemisphere.
+    if (dot(bentWorld, Nw) < 0.0) bentWorld = normalize(bentWorld - 2.0 * dot(bentWorld, Nw) * Nw);
+    imageStore(outA, q, vec4(indirect * ssl.gi2.x, clamp(visibility, 0.0, 1.0)));
+    imageStore(outB, q, vec4(encodeOctahedral(bentWorld), 1.0, 0.0));
+}

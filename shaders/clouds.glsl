@@ -1,249 +1,307 @@
-// Volumetric clouds: density field and lighting (included after weather_common.glsl).
+// Volumetric clouds: density field and lighting of up to kMaxCloudLayers independent layers
+// (included after weather_common.glsl). Rebuilt 2026-12-02 (ATMOSPHERE_OVERHAUL_REPORT.md sec. 4-5).
 //
-// Density = weather map (where clouds are, how tall each cell grows) x height profile
-//           x base shape noise (Perlin-Worley, low-frequency Worley fBm) eroded by detail
-//           noise (Worley fBm: wispy at the base, inverted - billowy, "cauliflower" - higher up).
-// This is the layered noise model of Schneider ("The Real-time Volumetric Cloudscapes of Horizon
-// Zero Dawn", 2015 / "Nubis", 2017), with a weather map extended for convective towers: cells of
-// a Worley field grow to individual heights, grouped by a large-scale cluster field, so a
-// cumulonimbus preset produces walls of towers of different heights rather than one layer.
+// DENSITY (per layer, weather.cloudLayers[i]):
+//   weather map slice i (weather_map.comp; 160 km around the camera in the layer's own cloud space, which
+//   drifts with the layer's own wind): presence, column top, column base, local cloud type
+//   x vertical profile of the local family (stratus / stratocumulus-altocumulus / cumulus-cumulonimbus)
+//   x 3D Perlin-Worley shape noise, ANISOTROPIC: stretched along the layer's band axis (rolls, bands and
+//     streets of stratiform and altocumulus decks; isotropic for cumulus), flattened vertically for
+//     stratiform families, DOMAIN-WARPED by a low-frequency vector noise (warpNoise) so that boundaries
+//     are irregular instead of following the noise lattice
+//   x undulating column base and top: the base of a stratocumulus / altocumulus deck is not a plane but
+//     rolls hundreds of metres deep - the faces of those rolls catch the grazing twilight sun (the lit
+//     salmon undersides of the reference photographs); a flat base would receive it at ~1 deg incidence
+//   eroded by Worley detail noise (wispy low in a column, billowy higher up); wind shear displaces the
+//     upper part of every column along the layer's shear direction.
+//   Cirrus (kind 1): thin ice layer, fibrous (strongly stretched, strongly warped) noise.
+//   Statistics standardised (weather_noise.comp: mean 0.5, sd 0.2) so 1 - coverage is a fill threshold.
 //
-// Lighting per sample (Hillaire 2016, "Physically Based Sky, Atmosphere and Cloud Rendering"):
-//   sun    sunlight that reached the sample through the AIR (transmittance LUT at the sample's
-//          altitude: low parts of a cloud at sunset get deep orange light, tall tops stay golden)
-//          x Beer-Lambert transmittance through the CLOUD towards the sun: an explicit cone march
-//            near the sample (45 m doubling segments, ~3-11 km) and, for the rest of the path
-//            through the layer - up to hundreds of kilometres when the sun is low - the
-//            statistical transmittance of the measured cloud field (cloud_layer.comp, Markov
-//            mixture of cloud and gaps). Without it a 6 am sun shone under any storm deck as soon
-//            as the first ~3 km towards it had a gap: the "golden storm" bug.
-//          x dual-lobe Henyey-Greenstein phase (strong forward peak: silver linings near the sun)
-//          with the multiple-scattering approximation of Wrenninge et al. (4 octaves: each
-//          octave scatters less, is extinguished less and is less forward-peaked). The far-field
-//          transmittance applies to every octave unscaled: distant clouds block the beam itself.
-//   diffuse  the light a cloud layer diffuses downwards (and the ground reflects back up), from
-//          two-stream / diffusion theory: sky light and sunlight entering at the layer top,
-//          transmitted 1 / (1 + 3/4 (1 - g) tau) through the optical depth tau above the sample
-//          (the larger of the layer's mean and the sample's own column). Deep in a deck and at its
-//          base this is the only light left - grey-blue at dawn, dim under a storm - and it is
-//          what lights the ground below (the sky cube sees the deck base).
-//   lightning  an isotropic flash source inside the cloud deck.
-// Integration: energy-conserving analytic integral of in-scattering over each step (Hillaire).
+// LIGHTING per sample (Hillaire 2016 / Wrenninge et al. 2013 / Jendersie & d'Eon 2023):
+//   beam     light i (Sun, Moon) that reached the sample through the AIR (spectral transmittance LUT at
+//            the sample's own position: the planet's shadow and the long, reddened twilight paths come
+//            from there) x Beer-Lambert transmittance through the sample's own layer (explicit cone march,
+//            then the statistical far field of the measured field) x the statistical transmittance of
+//            every OTHER layer the ray crosses (weather_common.glsl otherLayersTransmittance: inter-layer
+//            shadows) x the approximate Mie phase function of droplets, summed over multiple-scattering
+//            octaves (each octave scatters a^k, is extinguished b^k, has its asymmetry scaled c^k).
+//   diffuse  two-stream: the diffuse light falling onto the layer top (clear sky above + light diffused
+//            by the layers above; cloud_layer.comp mode 2) and the beam converted to diffuse light inside
+//            the layer, transmitted 1 / (1 + 3/4 (1 - g) tau) through the optical depth above the sample;
+//            from below the light reflected by the ground and the lower layers' tops. Directional: the
+//            radiance scattered towards the viewer weights the downward and upward fields with a
+//            first-order phase expansion (0.5 +- 0.75 g_eff cos), so a cloud base seen from below shows
+//            the forward-scattered light of the deck above it.
+//   No hard-coded colours anywhere: a sunset cloud's colour is the transmittance LUT's.
 
 #ifndef CLOUDS_GLSL
 #define CLOUDS_GLSL
 
-// Horizontal cloud-space position (metres) of a planet-frame point: the camera's world position
-// plus the wind drift, so clouds stay fixed in the world and move with the wind.
-vec2 cloudSpace(vec3 p) {
-    return p.xz + weather.cameraPosition.xz / weather.cameraPosition.w - weather.cloudMotion.xy;
-}
-
 float cloudAltitude(vec3 p) { return length(p) - kPlanetRadius; }
 
-// Weather maps (weather_map.comp): map 1 R presence, G cloud top (fraction of the layer),
-// B anvil, A per-cell random; map 2 R cloud base (fraction of the layer), G local cloud type,
-// B density multiplier, A erosion multiplier. 1024^2 windows of 160 km around the camera.
-layout(set = WEATHER_SET, binding = 9) uniform sampler2D weatherMap2;
-const float kWeatherMapExtent = 160000.0;
-
-vec2 weatherMapUv(vec2 q) {
-    // weather.shadowMap.xy holds the (snapped) map centre in cloud space for both maps.
-    return (q - weather.shadowMap.xy) / kWeatherMapExtent + 0.5;
+// Family weights of a local cloud type: x stratus, y stratocumulus / altocumulus, z cumulus (incl. Cb), w cumulonimbus.
+vec4 cloudFamilies(float t) {
+    float st = 1.0 - smoothstep(0.08, 0.24, t);
+    float cu = smoothstep(0.40, 0.58, t);
+    return vec4(st, max(1.0 - st - cu, 0.0), cu, smoothstep(0.7, 1.0, t));
 }
 
-vec4 sampleWeatherMap(vec2 q) {
-    vec2 uv = weatherMapUv(q);
-    vec4 w = textureLod(weatherMap, uv, 0.0);
-    // Fade out towards the window border (beyond ~70 km clouds are lost in the haze anyway).
-    float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;
-    w.r *= 1.0 - smoothstep(0.82, 0.98, edge);
-    return w;
-}
-
-// Local cloud family weights from the local type (weather_map.comp uses the same thresholds).
-vec3 cloudFamilies(float localType) {
-    float st = 1.0 - smoothstep(0.1, 0.28, localType);
-    float cu = smoothstep(0.38, 0.55, localType);
-    return vec3(st, max(1.0 - st - cu, 0.0), cu); // stratus, stratocumulus, cumulus
-}
-
-// Vertical profile within a column (x = 0 at the cloud base .. 1 at its top).
-float cloudProfile(float x, vec3 families) {
-    // Cumulus: a flat, sharp base (the lifting condensation level), full body, rounded top.
-    float cu = smoothstep(0.0, 0.06, x) * (1.0 - smoothstep(0.62, 1.0, x));
-    // Stratocumulus: flat base, lumpy top (from the erosion), a shallow body.
-    float sc = smoothstep(0.0, 0.08, x) * (1.0 - smoothstep(0.5, 1.0, x));
-    // Stratus: a thin sheet, soft top and bottom.
-    float st = smoothstep(0.0, 0.2, x) * (1.0 - smoothstep(0.45, 1.0, x));
-    return families.x * st + families.y * sc + families.z * cu;
+// Vertical profile within a column (x = 0 at its base .. 1 at its top).
+float cloudProfile(float x, vec4 f) {
+    float st = smoothstep(0.0, 0.25, x) * (1.0 - smoothstep(0.45, 1.0, x));
+    float sc = smoothstep(0.0, 0.14, x) * (1.0 - smoothstep(0.42, 1.0, x));
+    float cu = smoothstep(0.0, 0.05, x) * (1.0 - smoothstep(0.6, 1.0, x));
+    return f.x * st + f.y * sc + f.z * cu;
 }
 
 struct CloudSample {
-    float density;  // 0..~1 (multiply by the extinction coefficient)
+    float sigma;    // extinction coefficient (1/m)
     float hf;       // height fraction within the cloud column
     float above;    // metres of this cloud column above the sample
     float below;    // metres of this cloud column below the sample
 };
 
-// lod: 0 full detail, 1 no detail erosion (light march / empty-space skipping / shadow map).
-CloudSample cloudDensity(vec3 p, int lod) {
+CloudSample emptyCloud() {
     CloudSample s;
-    s.density = 0.0;
+    s.sigma = 0.0;
     s.hf = 0.0;
     s.above = 0.0;
     s.below = 0.0;
-    float base = weather.cloudLayer.x, top = weather.cloudLayer.y;
+    return s;
+}
+
+// Band frame of layer i: (along the band axis, across it) in metres.
+vec2 bandFrame(int i, vec2 q) {
+    vec2 axis = weather.cloudLayers[i].form.xy;
+    return vec2(dot(q, axis), dot(q, vec2(-axis.y, axis.x)));
+}
+
+// lod: 0 full detail, 1 no detail erosion (light march / empty-space skipping / shadow map / statistics).
+CloudSample cloudDensity(vec3 p, int i, int lod) {
+    CloudSample s = emptyCloud();
+    vec4 alt = weather.cloudLayers[i].altitude;
+    float base = alt.x, top = alt.y;
     float h = cloudAltitude(p);
-    float hf = (h - base) / (top - base);
-    if (hf <= 0.0 || hf >= 1.0) return s;
+    if (h <= base || h >= top) return s;
+    float thickness = top - base;
+    vec4 shape = weather.cloudLayers[i].shape;
+    vec4 motion = weather.cloudLayers[i].motion;
+    vec4 form = weather.cloudLayers[i].form;
+    vec4 mapInfo = weather.cloudLayers[i].mapInfo;
+    vec4 shearDir = weather.cloudLayers[i].shearDir;
 
-    vec2 q = cloudSpace(p);
-    vec4 wm = sampleWeatherMap(q);
+    // Wind shear: the upper part of every column is carried further along the shear direction.
+    vec2 q = layerCloudSpace(p, i) + shearDir.xy * ((h - base) * mapInfo.w);
+    vec4 wm = sampleWeatherMap(i, q);
     float presence = wm.r;
-    if (presence <= 0.002) return s;
-    vec4 wb = textureLod(weatherMap2, weatherMapUv(q), 0.0);
+    if (presence <= 0.003) return s;
 
-    // This column's cloud: its own base and top (fractions of the layer) and family.
-    float columnBase = wb.r;
-    float columnTop = max(wm.g, columnBase + 0.03);
-    float x = (hf - columnBase) / max(columnTop - columnBase, 0.02);
-    // Anvil: the tallest cumulonimbus towers spread out under the tropopause (top of the layer).
-    float anvil = weather.cloudShape.w * wm.b * smoothstep(0.78, 0.95, hf) * (1.0 - smoothstep(0.97, 1.0, hf));
+    vec4 fam = cloudFamilies(wm.a);
+    float scale = max(motion.w, 0.2);
+    float evolution = motion.z;
+    vec2 bf = bandFrame(i, q);
+    bool ice = mapInfo.z > 0.5;
+    // Anisotropy: stratiform families follow the band axis fully, cumulus barely.
+    float stretch = ice ? form.z : mix(1.0, form.z, fam.x + 0.85 * fam.y + 0.15 * fam.z);
+
+    // Low-frequency vector noise: domain warp and the undulation of the base / top (rolls).
+    vec3 warpPos = vec3(bf.x / (9000.0 * scale * stretch), h / 6000.0 + evolution * 0.004, bf.y / (9000.0 * scale));
+    vec3 warp = textureLod(warpNoise, warpPos, 0.0).xyz - 0.5; // ~ +-0.5, sd ~0.15
+    // Rolls: the base / top undulate at the scale of the deck's elements (~2-3 km across the bands,
+    // elongated along them), so their sun-facing slopes are 10-25 deg steep - steep enough to catch a
+    // grazing twilight sun that a flat base would receive at ~1 deg incidence.
+    float undulation = form.w;
+    vec3 rollPos = vec3(bf.x / (2600.0 * scale * sqrt(stretch)), evolution * 0.01 + 0.37 * float(i), bf.y / (2200.0 * scale));
+    vec2 roll = textureLod(warpNoise, rollPos, 0.0).xy - 0.5;
+    float columnBase = base + wm.b * thickness + undulation * clamp(0.5 + 2.4 * roll.x + 0.8 * warp.x, 0.0, 1.0);
+    float columnTop = base + max(wm.g, wm.b + 0.04) * thickness - undulation * 0.5 * clamp(0.5 - 2.4 * roll.y, 0.0, 1.0);
+    columnTop = max(columnTop, columnBase + 0.03 * thickness);
+    float x = (h - columnBase) / max(columnTop - columnBase, 1.0);
+    // Anvil: the towers that reach the top of the layer (tropopause) spread out beneath it.
+    float anvil = shape.w * smoothstep(0.78, 0.95, (h - base) / thickness) * (1.0 - smoothstep(0.97, 1.0, (h - base) / thickness)) * fam.w *
+                  smoothstep(0.8, 0.98, wm.g);
     if ((x <= 0.0 || x >= 1.0) && anvil <= 0.0) return s;
-    vec3 families = cloudFamilies(wb.g);
-    float profile = x > 0.0 && x < 1.0 ? cloudProfile(x, families) : 0.0;
-    // Kept below saturation: with full coverage the shape noise could not carve the boundary and
-    // clouds would be smooth extrusions of the weather map. Fill factor: cumulus ~0.56 (lobes with
-    // gaps) to 0.74 (cumulonimbus cores), stratocumulus 0.7, stratus 0.8, and a near-solid deck as
-    // the overall coverage approaches overcast.
-    float fill = families.x * 0.8 + families.y * 0.7 + families.z * mix(0.56, 0.74, smoothstep(0.6, 1.0, wb.g));
-    fill = max(fill, mix(0.56, 0.9, smoothstep(0.8, 1.0, weather.cloudLayer.z)));
-    float coverage = max(presence * profile, anvil * 0.85) * fill;
-    if (coverage <= 0.002) return s;
+    float xc = wSaturate(x);
 
-    // Wind shear: towers lean downwind with height.
-    float dirRad = atan(weather.wind.x, weather.wind.y);
-    vec2 shear = vec2(sin(dirRad), cos(dirRad)) * (hf * (top - base) * 0.12);
-    float scale = max(weather.cloudMotion.w, 0.2);
-    // Stratiform clouds are wider than tall: their shape noise is stretched horizontally.
-    float stretch = 1.0 + 0.6 * families.x + 0.3 * families.y;
-    vec3 shapePos = vec3((q + shear) / stretch, h) / (4200.0 * scale);
-    // Slow evolution: the noise field drifts slightly against the wind and rises (convection).
-    shapePos += vec3(0.013, 0.021 + 0.03 * weather.cloudShape.y, -0.009) * weather.cloudMotion.z + wm.a * 0.37;
-    vec4 n = textureLod(shapeNoise, shapePos, 0.0);
-    // Noise channels are standardised (mean 0.5, std 0.2): the shape value is a billowy field
-    // with known statistics, and 1 - coverage is the fill threshold.
-    float lowFbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
-    float shape = wSaturate(n.r * 0.75 + lowFbm * 0.25);
-    float cloud = wSaturate(wRemap(shape, 1.0 - coverage, 1.0, 0.0, 1.0)) * coverage;
+    float coverage;
+    float cloud;
+    if (ice) {
+        // Cirrus: fibrous ice. Very strong stretch along the band axis and a strong warp (hooks).
+        float profile = smoothstep(0.0, 0.3, xc) * (1.0 - smoothstep(0.55, 1.0, xc));
+        coverage = presence * profile;
+        if (coverage <= 0.003) return s;
+        vec3 fp = vec3(bf.x / (6000.0 * scale * stretch), h / 1500.0, bf.y / (1800.0 * scale)) + warp * 0.9;
+        fp += vec3(0.011, 0.0, -0.007) * evolution;
+        vec4 n = textureLod(shapeNoise, fp, 0.0);
+        float fibre = n.g * 0.5 + n.b * 0.3 + n.a * 0.2;
+        cloud = wSaturate(wRemap(fibre, 1.0 - coverage, 1.0, 0.0, 1.0)) * coverage;
+    } else {
+        float profile = (x > 0.0 && x < 1.0) ? cloudProfile(x, fam) : 0.0;
+        // Fill factor: lobed cumulus leave gaps in their footprint, decks less so; overcast closes.
+        float fill = fam.x * 0.82 + fam.y * 0.72 + fam.z * mix(0.56, 0.74, fam.w);
+        fill = max(fill, mix(0.56, 0.9, smoothstep(0.8, 1.0, alt.z)));
+        coverage = max(presence * profile, anvil * 0.85) * fill;
+        if (coverage <= 0.003) return s;
+        // Shape noise: horizontal scale ~4.2 km x layer scale, stretched along the bands; stratiform
+        // families have a finer vertical structure (layers are wider than tall).
+        float vertical = mix(0.35, 1.0, fam.z);
+        vec3 sp = vec3(bf.x / (4200.0 * scale * stretch), h / (4200.0 * scale * vertical), bf.y / (4200.0 * scale));
+        sp += warp * 0.55; // domain warp (in noise periods): irregular, flowing boundaries
+        sp += vec3(0.013, 0.021 + 0.03 * shape.y, -0.009) * evolution;
+        vec4 n = textureLod(shapeNoise, sp, 0.0);
+        float lowFbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+        float shapeValue = wSaturate(n.r * 0.75 + lowFbm * 0.25);
+        cloud = wSaturate(wRemap(shapeValue, 1.0 - coverage, 1.0, 0.0, 1.0)) * coverage;
+    }
     if (cloud <= 0.0) return s;
 
-    float xc = wSaturate(x);
     if (lod == 0) {
-        vec3 detailPos = vec3(q + shear * 1.3, h) / (520.0 * mix(1.0, scale, 0.5));
-        detailPos += vec3(0.11, 0.17 + 0.2 * weather.cloudShape.y, 0.05) * weather.cloudMotion.z * 3.0;
-        vec3 d = textureLod(detailNoise, detailPos, 0.0).rgb;
-        float detail = d.r * 0.625 + d.g * 0.25 + d.b * 0.125;
-        // Wispy, torn edges low in the cloud; rounded billows (inverted Worley) higher up.
+        float detailScale = max(shearDir.w, 100.0);
+        vec3 dp = vec3(bf.x / (detailScale * sqrt(stretch)), h / (detailScale * (ice ? 0.4 : 0.8)), bf.y / detailScale);
+        dp += warp * 1.7 + vec3(0.11, 0.17 + 0.2 * shape.y, 0.05) * evolution * 3.0;
+        vec3 dn = textureLod(detailNoise, dp, 0.0).rgb;
+        float detail = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
+        // Wispy, torn edges low in a column; rounded billows (inverted Worley) higher up.
         float billow = mix(detail, 1.0 - detail, wSaturate(xc * 3.0));
-        float erosion = mix(0.12, 0.5, weather.cloudShape.z) * mix(0.6, 1.0, weather.cloudShape.y) * wb.a;
+        float erosion = mix(0.12, 0.5, shape.z) * mix(0.75, 1.0, fam.z) * (ice ? 1.3 : 1.0);
         cloud = wSaturate(wRemap(cloud, billow * erosion, 1.0, 0.0, 1.0));
     }
-    // Denser cores higher up in convective cells; thin at the very base.
-    float gradient = mix(0.45, 1.0, smoothstep(0.0, 0.3, xc));
-    s.density = cloud * gradient * wb.b * weather.cloudLayer.w;
+    // Denser cores higher up in convective cells; thin at the very base (stratiform: uniform).
+    float gradient = mix(1.0, mix(0.45, 1.0, smoothstep(0.0, 0.3, xc)), fam.z);
+    s.sigma = cloud * gradient * alt.w;
     s.hf = xc;
-    float columnMetres = max(columnTop - columnBase, 0.02) * (top - base);
+    float columnMetres = max(columnTop - columnBase, 1.0);
     s.above = (1.0 - xc) * columnMetres;
     s.below = xc * columnMetres;
     return s;
 }
 
-// Optical depth towards the sun from p: 'steps' segments of doubling length (cone march; 6 steps
-// ~2.8 km, 8 steps ~11.5 km). farTransmittance: the statistical transmittance of the rest of the
-// path through the layer, from where the march ends (1 once it has left the layer).
-float cloudLightDepthDir(vec3 p, vec3 L, int light, int steps, out float farTransmittance) {
+// --- lighting ------------------------------------------------------------------------------------
+
+// Slowly varying lighting terms (the large-scale far field of the beams, the other layers' shadows, the
+// beam at the column base): they change over kilometres, so a camera-view march evaluates them every
+// kSlowPeriod in-cloud samples and reuses them in between (gSlowCache on, gSlowAge advanced by the march;
+// 2026-12-02 optimisation, ~4x fewer weather-map lookups). Other callers: always fresh.
+const int kSlowPeriod = 4;
+bool gSlowCache = false;
+int gSlowAge = 0;
+float gSlowFarT[2] = float[2](1.0, 1.0);
+float gSlowOtherT[2] = float[2](1.0, 1.0);
+vec3 gSlowBase[2] = vec3[2](vec3(0.0), vec3(0.0));
+bool slowFresh() { return !gSlowCache || gSlowAge == 0; }
+
+// Phase function of layer i (water droplets or ice), asymmetry scaled by 'scale'.
+float cloudPhase(int i, float nu, float scale) {
+    if (weather.cloudLayers[i].mapInfo.z > 0.5) return phaseIce(nu, scale);
+    return phaseCloudDroplets(nu, weather.cloudLayers[i].shearDir.z, scale);
+}
+
+// Multiple-scattering octaves (Wrenninge et al. 2013; a <= b keeps it energy conserving).
+float cloudOctaves(int i, float nu, float opticalDepth) {
+    float sum = 0.0;
+    float a = 1.0, b = 1.0, c = 1.0;
+    for (int k = 0; k < 5; ++k) {
+        sum += a * cloudPhase(i, nu, c) * exp(-opticalDepth * b);
+        a *= 0.5;
+        b *= 0.5;
+        c *= 0.5;
+    }
+    return sum;
+}
+
+// Optical depth towards light direction L from p within layer i: 'steps' segments of doubling length
+// (cone march; 6 steps ~2.8 km, 8 steps ~11.5 km). farTransmittance: the statistical transmittance of
+// the rest of the path through the layer (1 once the march has left it).
+float cloudLightDepth(vec3 p, int i, vec3 L, int light, int steps, out float farTransmittance) {
     float depth = 0.0;
     float t = 0.0;
     float segment = 45.0;
-    for (int i = 0; i < steps; ++i) {
-        float sample_t = t + segment * 0.5;
-        CloudSample c = cloudDensity(p + L * sample_t, i < 2 ? 0 : 1);
-        depth += c.density * segment;
+    for (int k = 0; k < steps; ++k) {
+        CloudSample c = cloudDensity(p + L * (t + segment * 0.5), i, k < 2 ? 0 : 1);
+        depth += c.sigma * segment;
         t += segment;
         segment *= 2.0;
     }
-    float hEnd = cloudAltitude(p + L * t);
-    // A path that dips below the base (light below the horizon) has left the layer: the air's
-    // transmittance (celestialLightAt) handles the rest.
-    farTransmittance = (hEnd < weather.cloudLayer.x && L.y < 0.0) ? 1.0 : cloudFarLightTransmittance(hEnd, light);
-    return depth * weather.cloudMisc.y;
-}
-float cloudLightDepth(vec3 p, int steps, out float farTransmittance) {
-    return cloudLightDepthDir(p, weather.sunDirection.xyz, 0, steps, farTransmittance);
+    // The rest of the path through this layer, from the large-scale distribution (incl. a far re-entry of a
+    // ray that grazes under the deck towards a low sun).
+    if (slowFresh()) gSlowFarT[light] = layerPathTransmittance(i, p + L * t, L);
+    farTransmittance = gSlowFarT[light];
+    return depth;
 }
 
-// Diffuse light inside the cloud layer at a sample (isotropic radiance, two-stream): half the
-// sphere sees the light coming down through the optical depth above (sky light on the layer top
-// and the sun- and moonlight scattered out of their beams), half the light coming up through the
-// depth below (reflected by the ground, and the artificial light of a city: light pollution lights
-// cloud bases from below). The optical depths are the larger of the layer's area mean at this
-// altitude (decks) and the sample's own column (an isolated cumulus shades its own base), the
-// column's from the larger of the sample's and the measured mean in-cloud extinction (the thin
-// base of a cumulus stands under a denser body). Light diffusing down a FINITE cloud also leaves
-// through its sides: the downward flux of the plane-parallel solution is scaled by
-// width / (width + height) of the cloud (mean cloud chord from the statistics; ~1 for a deck,
-// ~0.4 for a fair-weather cumulus) - a 3D escape approximation.
+// Fraction of a beam entering at the top that leaves a cloud column of optical depth tauAbove as
+// diffuse light (two-stream; mu0 = cosine of the light's zenith angle).
 float cloudBeamDiffuse(float tauAbove, float tDown, float mu0) {
     float direct = exp(-min(tauAbove / max(mu0, 0.02), 80.0));
     return max(max(direct, min(1.0, (0.5 + 0.75 * mu0) * tDown)) - direct, 0.0);
 }
-vec3 cloudAmbient(float h, CloudSample c) {
-    vec4 stats = cloudLayerStats(h);
-    float sigma = max(c.density * weather.cloudMisc.y, stats.z);
-    vec3 far = cloudFarField(h);
+
+// Diffuse light scattered towards the viewer (direction d) at a cloud sample of layer i, per unit
+// extinction (see the header: two-stream, directional).
+vec3 cloudAmbient(int i, vec3 p, CloudSample c, vec3 d) {
+    float h = cloudAltitude(p);
+    vec3 up = p / length(p);
+    vec4 stats = cloudLayerStats(i, h);
+    vec3 far = cloudFarField(i, h);
+    float sigma = max(c.sigma, stats.z);
     float tauAbove = max(far.y, sigma * c.above);
     float tauBelow = max(far.z, sigma * c.below);
     float escape = stats.y / (stats.y + c.above + c.below);
     const float g = 0.85;
     float tDown = 1.0 / (1.0 + 0.75 * (1.0 - g) * tauAbove);
     float tUp = 1.0 / (1.0 + 0.75 * (1.0 - g) * tauBelow);
-    float muSun = max(weather.sunDirection.y, 0.0), muMoon = max(weather.moonDirection.y, 0.0);
-    vec3 beams = weather.sunAboveClouds.rgb * (muSun * cloudBeamDiffuse(tauAbove, tDown, muSun));
-    if (moonLightActive()) beams += weather.moonAboveClouds.rgb * (muMoon * cloudBeamDiffuse(tauAbove, tDown, muMoon));
-    vec3 down = ((weather.skyAboveClouds.rgb + weather.moonSkyAboveClouds.rgb) * tDown + beams) * escape;
-    float base = weather.cloudLayer.x;
-    vec3 up = (weather.mieAbsorption.w * groundIrradianceTotal() + W_PI * artificialLightField(base)) * tUp;
-    return (down + up) * (0.5 / W_PI) + lightningSkyRadiance() * 0.5;
-}
-
-// Phase function used for the sun (dual-lobe HG; g scaled per multiple-scattering octave).
-float cloudPhase(float nu, float scale) {
-    return mix(phaseHg(nu, -0.2 * scale), phaseHg(nu, 0.82 * scale), 0.68);
-}
-
-// Octave sum (Wrenninge et al.): octave i scatters a^i, is extinguished b^i, phase eccentricity c^i.
-// A thick cloud reflects most of the light diffusely after many scattering events; with a = 0.6 /
-// b = 0.4 the higher orders carry light deep into the cloud.
-float cloudOctaves(float nu, float lightDepth) {
-    float sum = 0.0;
-    float a = 1.0, b = 1.0, g = 1.0;
-    for (int i = 0; i < 4; ++i) {
-        sum += a * cloudPhase(nu, g) * exp(-lightDepth * b);
-        a *= 0.6;
-        b *= 0.4;
-        g *= 0.5;
+    vec3 topDiffuse, upAtBase, sunTop, moonTop;
+    if (cloudStatsValid()) {
+        topDiffuse = profileTexel(i, 4, 0).rgb;
+        upAtBase = profileTexel(i, 4, 2).rgb;
+        sunTop = profileTexel(i, 4, 3).rgb;
+        moonTop = profileTexel(i, 4, 4).rgb;
+    } else {
+        float rTop = kPlanetRadius + layerTop(i);
+        topDiffuse = clearSkyAbove(rTop, weather.sunDirection.y) * weather.solarIrradiance.rgb;
+        sunTop = celestialLightAt(vec3(0.0, rTop, 0.0), 0);
+        moonTop = vec3(0.0);
+        upAtBase = topDiffuse * 0.3 * weather.ozoneAbsorption.w;
     }
-    return sum;
+    float muSun = max(dot(up, weather.sunDirection.xyz), 0.0);
+    float muMoon = max(dot(up, weather.moonDirection.xyz), 0.0);
+    vec3 down = topDiffuse * tDown + sunTop * (muSun * cloudBeamDiffuse(tauAbove, tDown, muSun));
+    if (moonLightActive()) down += moonTop * (muMoon * cloudBeamDiffuse(tauAbove, tDown, muMoon));
+    down *= escape;
+    vec3 upward = (upAtBase + W_PI * artificialLightField(layerBase(i))) * tUp;
+    // Beams entering through the BASE (a sun under the layer's local horizon, i.e. twilight): projected onto
+    // the rough base (half of the roll slopes face the light: 0.5 sin(slope - elevation)) at this sample's
+    // own column base - where the planet's shadow and the long reddened path are evaluated - and diffused
+    // up through the optical depth below the sample (the same two-stream conversion as at the top). The
+    // cone march alone carries grazing light only a few metres in: the octaves attenuate along kilometres
+    // of deck, while real light diffuses ~a transport mean free path (~100 m) into every lit roll.
+    float slope = atan(2.0 * weather.cloudLayers[i].form.w / (2400.0 * max(weather.cloudLayers[i].motion.w, 0.2))) + 0.1;
+    vec3 basePoint = p - up * c.below;
+    for (int l = 0; l < 2; ++l) {
+        if (l == 1 && !moonLightActive()) break;
+        vec3 L = celestialDirection(l);
+        float muL = dot(up, L);
+        float muEff = 0.5 * max(sin(slope - asin(clamp(muL, -1.0, 1.0))), 0.0);
+        if (muEff <= 1e-4) continue;
+        // Blocked by this layer itself when the light comes from above the base (it would cross the deck)
+        // and by the other layers on its way. Slowly varying: cached along a camera march.
+        if (slowFresh()) {
+            vec3 E = celestialLightAt(basePoint, l);
+            gSlowBase[l] = E.r + E.g + E.b < 1e-20 ? vec3(0.0)
+                                                   : E * (layerPathTransmittance(i, basePoint - up * 2.0, L) * otherLayersTransmittance(basePoint, L, i));
+        }
+        upward += gSlowBase[l] * (muEff * cloudBeamDiffuse(tauBelow, tUp, muEff));
+    }
+    // Directional weighting (first-order phase expansion, g_eff = 0.5 for diffuse light in cloud).
+    float vy = dot(d, up);
+    vec3 result = down * ((0.5 + 0.375 * vy) / W_PI) + upward * ((0.5 - 0.375 * vy) / W_PI);
+    return result + lightningSkyRadiance() * 0.5;
 }
 
-// Light i's beam scattered towards the viewer (direction -d) at a cloud sample, per unit extinction.
-// Explicit cone march blended with the statistical estimate by the light's march weight (CPU:
-// WeatherFrame::sunMarchWeight / moonMarchWeight). The march runs for the light that dominates at
-// cloud altitude - both only in the narrow twilight band where they are comparable - so moonlit clouds
-// cost no more than sunlit ones.
-vec3 cloudBeamScattering(vec3 p, CloudSample c, vec3 d, int light, int lightSteps) {
+// Light i's beam scattered towards the viewer at a cloud sample of layer i, per unit extinction: the
+// explicit cone march blended with the statistical estimate by the light's march weight (CPU), times
+// the transmittance of the other layers.
+vec3 cloudBeamScattering(vec3 p, int layer, CloudSample c, vec3 d, int light, int lightSteps) {
     float weight = celestialMarchWeight(light);
     if (weight < 0.0) return vec3(0.0);
     vec3 E = celestialLightAt(p, light);
@@ -251,23 +309,24 @@ vec3 cloudBeamScattering(vec3 p, CloudSample c, vec3 d, int light, int lightStep
     vec3 L = celestialDirection(light);
     float nu = dot(d, L);
     float term = 0.0;
-    if (weight < 1.0) term += (1.0 - weight) * cloudOctaves(nu, 0.0) * cloudFarLightTransmittance(cloudAltitude(p), light);
+    if (weight < 1.0) term += (1.0 - weight) * cloudOctaves(layer, nu, 0.0) * layerPathTransmittance(layer, p, L);
     if (weight > 0.0) {
         float farT;
-        float lightDepth = cloudLightDepthDir(p, L, light, lightSteps, farT);
-        term += weight * cloudOctaves(nu, lightDepth) * farT;
+        float depth = cloudLightDepth(p, layer, L, light, lightSteps, farT);
+        term += weight * cloudOctaves(layer, nu, depth) * farT;
     }
-    // Powder (Schneider): the dark fringes between billows facing away from the light.
-    float powder = 1.0 - exp(-c.density * weather.cloudMisc.y * 160.0);
-    term *= mix(1.0, powder, weather.cloudMisc.w * 0.5 * (1.0 - wSaturate(nu)));
-    return E * term;
+    if (term <= 0.0) return vec3(0.0);
+    if (slowFresh()) gSlowOtherT[light] = otherLayersTransmittance(p, L, layer);
+    return E * (term * gSlowOtherT[light]);
 }
 
-// Radiance scattered towards the viewer per unit extinction at a cloud sample (multiply by sigma_s),
-// for view direction d: the Sun's and the Moon's beams, diffuse light, lightning.
-vec3 cloudScattering(vec3 p, CloudSample c, vec3 d, int lightSteps) {
-    vec3 result = cloudBeamScattering(p, c, d, 0, lightSteps) + cloudBeamScattering(p, c, d, 1, lightSteps) + cloudAmbient(cloudAltitude(p), c);
-    // Lightning: an isotropic source inside the deck.
+// Radiance scattered towards the viewer per unit extinction at a cloud sample (multiply by sigma_s).
+vec3 cloudScattering(vec3 p, int layer, CloudSample c, vec3 d, int lightSteps) {
+    // Diagnostic views 'direct' / 'indirect' apply to the clouds too: beams only / diffuse light only.
+    bool directOnly = weather.flags.w == WEATHER_DEBUG_DIRECT, indirectOnly = weather.flags.w == WEATHER_DEBUG_INDIRECT;
+    vec3 result = vec3(0.0);
+    if (!indirectOnly) result += cloudBeamScattering(p, layer, c, d, 0, lightSteps) + cloudBeamScattering(p, layer, c, d, 1, lightSteps);
+    if (!directOnly) result += cloudAmbient(layer, p, c, d);
     if (weather.lightning.w > 0.0) {
         vec3 flashPos = vec3(weather.lightning.x, kPlanetRadius + weather.lightning.y, weather.lightning.z);
         float dist = length(p - flashPos);

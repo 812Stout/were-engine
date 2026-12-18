@@ -8,6 +8,7 @@
 #include "renderer/rt_compile_guard.h"
 #include "renderer/vk_common.h"
 #include "renderer/render_safety_test.h"
+#include "fire/fire_test.h"
 #include "weather/weather_test.h"
 
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <functional>
 #include <string>
 
 #ifdef _WIN32
@@ -61,8 +63,19 @@ void printUsage() {
         "Rendering (also adjustable at runtime, see F10):\n"
         "  --shadows <0|1>  --shadow-res <px>  --cascades <1-4>  --pcf <0-3>\n"
         "  --fxaa <0|1>  --exposure <EV>  --env-lighting <0|1>  --sky <0|1>\n"
+        "  --tonemapper <aces|reinhard|clamp|aces-hill|agx>\n"
+        "  --volumetrics <preset>     Light shafts: off low medium high (default) ultra custom\n"
+        "  --volumetric-density <x>  --volumetric-haze <1/m>  --volumetric-anisotropy <g>  --volumetric-intensity <x>\n"
+        "  --volumetric-debug <0-2>   1 = the scattered light alone, 2 = the transmittance\n"
+        "  --optics <0|1>             Camera lens effects: bloom, lens flare, vignette (default 1)\n"
+        "  --bloom <0..1>  --lens-flare <strength>  --white-balance <kelvin>\n"
         "  --shading <legacy|pbr>     PBR requires shaders/pbr_brdf.glsl to be implemented\n"
         "  --debug-view <index>       Start in a debug view (see F3)\n"
+        "  --hiz-level <n>            Hi-Z level shown by the Hi-Z debug views\n"
+        "  --transparent <0|1>        0 skips alpha-blended draws (G-buffer checks; default 1)\n"
+        "  --ssilvb <0|1>  --ssr <0|1>  --ssl-temporal <0|1>  --ssl-denoise <0|1>\n"
+        "                             Hybrid mode: screen-space indirect light / reflections (default 1)\n"
+        "  --ssilvb-radius <m>  --ssilvb-slices <n>  --ssilvb-steps <n>   SSILVB gather settings\n"
         "\n"
         "Ray tracing (needs a GPU with hardware ray tracing; otherwise ignored):\n"
         "  --no-ray-tracing           Do not use hardware ray tracing even if available\n"
@@ -72,7 +85,7 @@ void printUsage() {
         "  --rt-guard-test            CPU-only test of the ray tracing compile guard's decisions (exit 0 = passed)\n"
         "  --gpu-breadcrumb-test      CPU-only test of the GPU hang breadcrumb report (exit 0 = passed)\n"
         "  --glass <on|off>           FBX: transmission inferred from material names (default on; off = glass and bottles opaque)\n"
-        "  --render-mode <raster|pt>  Rasterizer (default) or progressive path tracer\n"
+        "  --render-mode <raster|hybrid|pt>  Rasterizer (default), adaptive hybrid (in development) or path tracer\n"
         "  --shadow-technique <maps|rt|compare>  Sun shadows: shadow maps, ray traced, split screen\n"
         "  --rt-soft <rays>           Soft ray-traced shadows with this many rays (0 = hard)\n"
         "  --sun-radius <degrees>     Angular radius of the sun's disc (default 0.27)\n"
@@ -84,9 +97,11 @@ void printUsage() {
         "  --temporal <0|1>           Temporal reprojection/accumulation (both 0 = unbiased reference accumulation)\n"
         "  --denoise-quality <low|medium|high>  --taa <0|1>  --jitter <0|1>  --history-cap <frames>\n"
         "  --denoise-compare <0|1>    Split screen: raw samples left, denoised right\n"
-        "  --denoiser <custom>        Reconstruction backend (custom SVGF-style denoiser)\n"
+        "  --denoiser <custom|dlss-rr> Reconstruction backend (default dlss-rr; custom where DLSS-RR is unavailable)\n"
         "  --render-safety-test       CPU-only reconstruction and saved-setting tests\n"
-        "  --gpu-diagnostics          Frame CPU trace and finer GPU markers (affects timing)\n"
+        "  --gpu-diagnostics          Frame/NGX CPU trace and finer GPU markers (affects timing)\n"
+        "  --rr-preset <0|4|5|6>      DLSS-RR render preset: 0 default, 4 D, 5 E, 6 F\n"
+        "  --rr-scale <0.333..1>      DLSS-RR render scale: 1 DLAA, 0.667 quality, 0.5 performance\n"
         "  --camera-yaw <rad>         Turn the start camera by this angle\n"
         "  --camera-pan <rad>         Turn the camera by this angle every frame (repeatable motion tests)\n"
         "  --camera-dolly <m>         Move the camera forward by this distance every frame\n"
@@ -128,6 +143,8 @@ void printUsage() {
         "                             validation errors, 3 on logged errors\n"
         "  --alpha-test               Compare alpha-masked surfaces between rasterization, shadow maps,\n"
         "                             ray-traced shadows and the path tracer (for assets/test_scenes/alpha_test)\n"
+        "  --history-test             G-buffer history resets on scripted events (mode switch, camera cut,\n"
+        "                             resize, scene reload); logs HISTORY TEST: PASS/FAIL, then exits\n"
         "  --weather-test             CPU-only weather / atmosphere / hydrology checks (no window, no GPU), then exit\n"
         "  --scene-validate <file>    CPU-only check of the scene data the GPU reads (index ranges, materials,\n"
         "                             textures, non-finite values), then exit\n"
@@ -140,11 +157,99 @@ void printUsage() {
         "  --weather-file <file>      Enable weather with a saved preset file\n"
         "  --weather-time <hours>     Time of day (the sun follows the clock)\n"
         "  --weather-freeze           No weather animation (converged reference renders)\n"
+        "  --sky-quality <preset>     Sky / cloud quality: low medium high (default) ultra reference\n"
+        "                             (reference: full-resolution sky view, explicit integration, no LUT shortcuts)\n"
         "  --weather-debug <view>     Weather diagnostic view: cloud_coverage march_steps history volumetric\n"
         "                             rain_exposure wetness runoff drips\n"
+        "  --fire <file|preset|off>   Volumetric fire: an emitter file (.fire), or one of campfire torch bonfire blaze smoke\n"
+        "                             placed in front of the camera. Default: assets/fire_config/<scene>.fire, else\n"
+        "                             the .fire file next to the scene\n"
+        "  --fire-vdb <path>          Play an OpenVDB / NanoVDB file or a folder of frames (Blender, Houdini)\n"
+        "  --fire-vdb-y-up            ... that is Y up (Houdini) instead of Z up (Blender)\n"
+        "  --fire-at <x> <y> <z>      Position of that fire\n"
+        "  --fire-quality <preset>    low medium high (default) ultra cinematic\n"
+        "  --fire-freeze <frames>     Burn for that many frames, then hold still (converged reference renders)\n"
+        "  --fire-bake <folder>       Write the simulated fire as a VDB sequence (30 frames per second)\n"
+        "  --fire-test                CPU-only checks of the fire data paths (no window, no GPU), then exit\n"
         "  --fps-cap <fps>            Frame limiter without vsync (default 240 interactive, off for measurement runs; 0 = off)\n"
         "  --log-level <trace|debug|info|warn|error>\n"
         "  --help\n");
+}
+
+// The volumetric fire and camera lens options; false = not one of them. Apart from main()'s chain
+// because MSVC nests every `else if` and stops at 128 levels (C1061).
+bool parseFireOrLensOption(const std::string& arg, const std::function<const char*()>& value, core::AppOptions& options, bool& badArguments) {
+    if (arg == "--volumetrics") {
+        const std::string name = value();
+        bool known = name == "off";
+        if (known) options.renderOverrides.push_back([](gfx::RenderSettings& s) { s.volumetrics.enabled = false; });
+        for (uint32_t i = 0; i < static_cast<uint32_t>(gfx::VolumetricQuality::Count); ++i) {
+            const gfx::VolumetricQuality quality = static_cast<gfx::VolumetricQuality>(i);
+            if (name != gfx::volumetricQualityName(quality)) continue;
+            known = true;
+            options.renderOverrides.push_back([quality](gfx::RenderSettings& s) {
+                s.volumetrics.enabled = true;
+                s.volumetrics.quality = quality;
+            });
+        }
+        if (!known) badArguments = true;
+    } else if (arg == "--volumetric-density") {
+        const float density = std::clamp(static_cast<float>(std::atof(value())), 0.0f, 20.0f);
+        options.renderOverrides.push_back([density](gfx::RenderSettings& s) { s.volumetrics.density = density; });
+    } else if (arg == "--volumetric-anisotropy") {
+        const float g = std::clamp(static_cast<float>(std::atof(value())), -0.95f, 0.95f);
+        options.renderOverrides.push_back([g](gfx::RenderSettings& s) { s.volumetrics.anisotropy = g; });
+    } else if (arg == "--volumetric-intensity") {
+        const float intensity = std::clamp(static_cast<float>(std::atof(value())), 0.0f, 20.0f);
+        options.renderOverrides.push_back([intensity](gfx::RenderSettings& s) { s.volumetrics.sunIntensity = intensity; });
+    } else if (arg == "--volumetric-haze") {
+        const float haze = std::clamp(static_cast<float>(std::atof(value())), 0.0f, 1.0f);
+        options.renderOverrides.push_back([haze](gfx::RenderSettings& s) { s.volumetrics.haze = haze; });
+    } else if (arg == "--volumetric-debug") {
+        const uint32_t view = static_cast<uint32_t>(std::clamp(std::atoi(value()), 0, 2));
+        options.renderOverrides.push_back([view](gfx::RenderSettings& s) { s.volumetrics.debugView = view; });
+    } else if (arg == "--optics") {
+        const bool on = std::atoi(value()) != 0;
+        options.renderOverrides.push_back([on](gfx::RenderSettings& s) { s.optics.enabled = on; });
+    } else if (arg == "--bloom") {
+        const float strength = std::clamp(static_cast<float>(std::atof(value())), 0.0f, 1.0f);
+        options.renderOverrides.push_back([strength](gfx::RenderSettings& s) {
+            s.optics.bloom = strength > 0.0f;
+            s.optics.bloomStrength = strength;
+        });
+    } else if (arg == "--lens-flare") {
+        const float strength = std::clamp(static_cast<float>(std::atof(value())), 0.0f, 20.0f);
+        options.renderOverrides.push_back([strength](gfx::RenderSettings& s) {
+            s.optics.lensFlare = strength > 0.0f;
+            s.optics.ghostIntensity = s.optics.starburst = strength;
+        });
+    } else if (arg == "--white-balance") {
+        const float kelvin = std::clamp(static_cast<float>(std::atof(value())), 1800.0f, 15000.0f);
+        options.renderOverrides.push_back([kelvin](gfx::RenderSettings& s) { s.optics.whiteBalance = kelvin; });
+    } else if (arg == "--tonemapper") {
+        const std::string name = value();
+        const char* const names[] = {"aces", "reinhard", "clamp", "aces-hill", "agx"};
+        uint32_t index = 0;
+        while (index < std::size(names) && name != names[index]) ++index;
+        if (index == std::size(names)) badArguments = true;
+        else options.renderOverrides.push_back([index](gfx::RenderSettings& s) { s.tonemapper = static_cast<gfx::Tonemapper>(index); });
+    }
+    else if (arg == "--fire") options.fireSpec = value();
+    else if (arg == "--fire-vdb") options.fireVdb = value();
+    else if (arg == "--fire-vdb-y-up") options.fireVdbYUp = true;
+    else if (arg == "--fire-at") {
+        std::array<float, 3> at{};
+        for (float& v : at) v = static_cast<float>(std::atof(value()));
+        options.fireAt = at;
+    }
+    else if (arg == "--fire-quality") options.fireQuality = value();
+    else if (arg == "--fire-freeze") {
+        options.fireFreeze = true;
+        options.fireWarmupFrames = std::max(std::atoi(value()), 0);
+    }
+    else if (arg == "--fire-bake") options.fireBakeDirectory = value();
+    else return false;
+    return true;
 }
 
 } // namespace
@@ -181,9 +286,55 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        if (parseFireOrLensOption(arg, value, options, badArguments)) continue;
+        bool parsed = true; // by the first half of the long chain below
         // Outside the else-if chain below: MSVC limits how deeply that chain may nest (C1061).
+        if (arg == "--sky-quality") {
+            options.skyQuality = value();
+            continue;
+        }
         if (arg == "--gpu-hang-test") {
             gpuHangTest = true;
+            continue;
+        }
+        if (arg == "--history-test") { options.historyTest = true; continue; }
+        if (arg == "--hiz-level") { // level shown by the Hi-Z debug views
+            const uint32_t level = static_cast<uint32_t>(std::max(0, std::atoi(value())));
+            options.renderOverrides.push_back([level](gfx::RenderSettings& s) { s.hybrid.hizDebugLevel = level; });
+            continue;
+        }
+        if (arg == "--ssilvb" || arg == "--ssr" || arg == "--ssl-temporal" || arg == "--ssl-denoise") { // hybrid stage 2 toggles
+            const bool on = std::atoi(value()) != 0;
+            const std::string name = arg;
+            options.renderOverrides.push_back([on, name](gfx::RenderSettings& s) {
+                if (name == "--ssilvb") s.hybrid.ssilvb = on;
+                else if (name == "--ssr") s.hybrid.ssr = on;
+                else if (name == "--ssl-temporal") s.hybrid.temporal = on;
+                else s.hybrid.denoise = on;
+            });
+            continue;
+        }
+        if (arg == "--ssilvb-radius" || arg == "--ssilvb-slices" || arg == "--ssilvb-steps" || arg == "--ssilvb-thickness") {
+            const float v = static_cast<float>(std::atof(value()));
+            const std::string name = arg;
+            options.renderOverrides.push_back([v, name](gfx::RenderSettings& s) {
+                if (name == "--ssilvb-radius") s.hybrid.ssilvbRadius = std::max(v, 0.05f);
+                else if (name == "--ssilvb-thickness") s.hybrid.ssilvbThickness = std::max(v, 0.01f);
+                else if (name == "--ssilvb-slices") s.hybrid.ssilvbSlices = static_cast<uint32_t>(std::max(v, 1.0f));
+                else s.hybrid.ssilvbSteps = static_cast<uint32_t>(std::max(v, 1.0f));
+            });
+            continue;
+        }
+        if (arg == "--transparent") { // diagnostic: 0 skips alpha-blended draws
+            const bool on = std::atoi(value()) != 0;
+            options.renderOverrides.push_back([on](gfx::RenderSettings& s) { s.drawTransparent = on; });
+            continue;
+        }
+        if (arg == "--rr-scale") {
+            const float scale = static_cast<float>(std::atof(value()));
+            if (!(scale >= 0.333f && scale <= 1.0f)) badArguments = true;
+            const float clamped = std::clamp(scale, 0.333f, 1.0f);
+            options.renderOverrides.push_back([clamped](gfx::RenderSettings& s) { s.pathTracer.denoiser.rrRenderScale = clamped; });
             continue;
         }
         // Ray tracing compile guard (renderer/rt_compile_guard.h).
@@ -223,6 +374,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--weather-test") {
             return weather::runWeatherTest();
+        } else if (arg == "--fire-test") {
+            return fire::runFireTest();
         } else if (arg == "--scene-validate") {
         {
             // CPU only: --scene-validate <file> [glass-off]
@@ -317,8 +470,10 @@ int main(int argc, char** argv) {
         else if (arg == "--no-ser") options.invocationReorder = false;
         else if (arg == "--render-mode") {
             const std::string mode = value();
-            if (mode != "raster" && mode != "pt") badArguments = true;
-            const gfx::RenderMode renderMode = mode == "pt" ? gfx::RenderMode::PathTraced : gfx::RenderMode::Raster;
+            if (mode != "raster" && mode != "pt" && mode != "hybrid") badArguments = true;
+            const gfx::RenderMode renderMode = mode == "pt"       ? gfx::RenderMode::PathTraced
+                                               : mode == "hybrid" ? gfx::RenderMode::Hybrid
+                                                                  : gfx::RenderMode::Raster;
             options.renderOverrides.push_back([renderMode](gfx::RenderSettings& s) { s.renderMode = renderMode; });
         } else if (arg == "--shadow-technique") {
             const std::string name = value();
@@ -379,9 +534,14 @@ int main(int argc, char** argv) {
             options.renderOverrides.push_back([n](gfx::RenderSettings& s) { s.pathTracer.rouletteStartBounce = n; });
         } else if (arg == "--denoiser") {
             const std::string name = value();
-            if (name != "custom") badArguments = true;
-            const gfx::DenoiserBackend backend = gfx::DenoiserBackend::Custom;
+            if (name != "custom" && name != "dlss-rr") badArguments = true;
+            const gfx::DenoiserBackend backend =
+                name == "custom" ? gfx::DenoiserBackend::Custom : gfx::DenoiserBackend::DlssRayReconstruction;
             options.renderOverrides.push_back([backend](gfx::RenderSettings& s) { s.pathTracer.denoiser.backend = backend; });
+        } else if (arg == "--rr-preset") {
+            const uint32_t preset = static_cast<uint32_t>(std::clamp(std::atoi(value()), 0, 6));
+            if (preset != 0 && preset < 4) badArguments = true;
+            options.renderOverrides.push_back([preset](gfx::RenderSettings& s) { s.pathTracer.denoiser.rrPreset = preset; });
         } else if (arg == "--denoise") {
             const bool on = std::atoi(value()) != 0;
             options.renderOverrides.push_back([on](gfx::RenderSettings& s) { s.pathTracer.denoiser.spatial = on; });
@@ -464,7 +624,10 @@ int main(int argc, char** argv) {
             options.measure = value();
             if (options.measure != "shadows" && options.measure != "pom") badArguments = true;
         }
-        else if (arg == "--explore") options.exploreAtStart = true;
+        else parsed = false;
+        if (parsed) continue;
+        // The second half, for the same limit of 128 levels (C1061).
+        if (arg == "--explore") options.exploreAtStart = true;
         else if (arg == "--no-audio") options.audioEnabled = false;
         else if (arg == "--audio-dir") options.audioDirectory = value();
         else if (arg == "--explore-test") options.exploreTest = true;
@@ -507,9 +670,13 @@ int main(int argc, char** argv) {
             badArguments = true;
         }
     }
-    if (options.selfTest) options.exitAfterFrames = 1130;
+    if (options.selfTest) options.exitAfterFrames = 1210;
     if (options.alphaTest) options.exitAfterFrames = 48;
     if (options.exploreTest) options.exitAfterFrames = 1900;
+    if (options.historyTest) {
+        options.exitAfterFrames = 400; // ends itself after the last scripted event
+        options.audioEnabled = false;
+    }
     if (options.glassTest) {
         options.exitAfterFrames = 2000; // ends itself after the measurement
         options.audioEnabled = false;

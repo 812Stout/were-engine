@@ -1,0 +1,5 @@
+DIAG preset clear sun_elevation 45.00 deg | direct_sun_ground (after air) 19.495, x cloud beam T 1.0000 -> on horizontal 13.7850 | cloud_tau_vertical_mean 0.0 cloud_tau_slant_sun -0.0 cover 0.00 | regional_beam_T 1.0000 | diffuse_sky_E 1.4872 (clear-sky 1.2691) | ground_E 15.2722 | extinction_ground 0.021 /km (rain 0.000 snow 0.000) visibility 189.33 km | rain 0.0 mm/h | exposure -0.03 EV (meter 20.198)
+DIAG contrast | 0.25 km T 0.995 | 0.50 km T 0.990 | 1.00 km T 0.980 | 2.00 km T 0.960 | 5.00 km T 0.903 | 10.00 km T 0.817
+HDR sky luminance: mean 0.7272 p05 0.3207 p50 0.5561 p95 1.6470 (p95/p05 5.14)
+HDR ground luminance: mean 0.7309 p05 0.7295 p50 0.7297 p95 0.7339 (p95/p05 1.01)
+s1_clear_noon.png: clear 480x270, sun elevation 45.0 deg azimuth -180, view yaw -35 pitch 12, exposure -0.03 EV; textures 6.3 s, render 0.1 s

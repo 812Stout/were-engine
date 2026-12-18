@@ -21,7 +21,7 @@ namespace core {
 namespace {
 
 const char* const kTabNames[] = {"Rendering", "Lighting & PBR", "Shadows", "Textures & Memory", "Debug Views",
-                                 "Profiling", "Ray Tracing", "Parallax Mapping", "Exploration / Audio", "Weather"};
+                                 "Profiling", "Ray Tracing", "Parallax Mapping", "Exploration / Audio", "Weather", "Fire"};
 
 std::string mib(uint64_t bytes) { return std::format("{:.0f} MiB", static_cast<double>(bytes) / (1024.0 * 1024.0)); }
 
@@ -110,7 +110,7 @@ void Application::buildDevUi() {
         const Panel panels[] = {&Application::uiRendering, &Application::uiLighting, &Application::uiShadows,
                                 &Application::uiTextures, &Application::uiDebugVisualization, &Application::uiProfiling,
                                 &Application::uiRayTracing, &Application::uiParallax, &Application::uiExploration,
-                                &Application::uiWeather};
+                                &Application::uiWeather, &Application::uiFire};
         for (int i = 0; i < static_cast<int>(std::size(panels)); ++i) {
             const ImGuiTabItemFlags flags = m_uiTabRequest == i ? ImGuiTabItemFlags_SetSelected : 0;
             if (ImGui::BeginTabItem(kTabNames[i], nullptr, flags)) {
@@ -156,6 +156,35 @@ void Application::uiRendering() {
     debugViewCombo("Debug view", &m_settings.debugView, pathTraced);
     if (!gfx::debugViewSupported(m_settings.debugView, pathTraced))
         disabledReason("This view is not produced by the active renderer: it shows the lit image.");
+    if (m_settings.debugView == gfx::DebugView::HiZMin || m_settings.debugView == gfx::DebugView::HiZMax) {
+        int level = static_cast<int>(m_settings.hybrid.hizDebugLevel);
+        if (ImGui::SliderInt("Hi-Z level", &level, 0, 12)) m_settings.hybrid.hizDebugLevel = static_cast<uint32_t>(level);
+        helpMarker("Level of the min/max depth pyramid shown (0 = full resolution; clamped to the pyramid's last level).");
+    }
+    if (m_settings.renderMode == gfx::RenderMode::Hybrid && ImGui::TreeNode("Screen-space lighting (hybrid)")) {
+        gfx::HybridSettings& h = m_settings.hybrid;
+        ImGui::Checkbox("SSILVB indirect light + AO", &h.ssilvb);
+        helpMarker("Screen-space indirect lighting with visibility bitmasks: one bounce of near-field light from last "
+                   "frame's image (more over frames), directional occlusion of the sky and a bent normal.");
+        ImGui::BeginDisabled(!h.ssilvb);
+        int slices = static_cast<int>(h.ssilvbSlices), steps = static_cast<int>(h.ssilvbSteps);
+        if (ImGui::SliderInt("Slices", &slices, 1, 4)) h.ssilvbSlices = static_cast<uint32_t>(slices);
+        if (ImGui::SliderInt("Steps per side", &steps, 2, 16)) h.ssilvbSteps = static_cast<uint32_t>(steps);
+        ImGui::SliderFloat("Radius (m)", &h.ssilvbRadius, 0.25f, 10.0f, "%.2f");
+        ImGui::SliderFloat("Thickness (m)", &h.ssilvbThickness, 0.05f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Bounce intensity", &h.ssilvbIntensity, 0.0f, 2.0f, "%.2f");
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Screen-space reflections", &h.ssr);
+        helpMarker("Hi-Z traced reflections (GGX-sampled by roughness), blended over the environment by confidence.");
+        ImGui::BeginDisabled(!h.ssr);
+        ImGui::SliderFloat("Roughness cutoff", &h.ssrRoughnessCutoff, 0.05f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Hit thickness (m)", &h.ssrThickness, 0.02f, 2.0f, "%.2f");
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Temporal accumulation", &h.temporal);
+        ImGui::SameLine();
+        ImGui::Checkbox("Spatial denoise", &h.denoise);
+        ImGui::TreePop();
+    }
     bool vsync = m_renderer->vsync();
     if (ImGui::Checkbox("VSync", &vsync)) m_renderer->setVsync(vsync);
     helpMarker("Recreates the swapchain. Off uses the immediate (or mailbox) present mode.");
@@ -329,6 +358,89 @@ void Application::uiLighting() {
     ImGui::SeparatorText("Exposure and tone mapping");
     ImGui::SliderFloat("Exposure (EV)", &m_settings.exposureEv, -6.0f, 6.0f, "%+.2f");
     enumCombo("Tone mapper", &m_settings.tonemapper, static_cast<uint32_t>(gfx::Tonemapper::Count), gfx::tonemapperName);
+
+    gfx::VolumetricSettings& v = m_settings.volumetrics;
+    ImGui::SeparatorText("Volumetric lighting");
+    ImGui::Checkbox("Light shafts", &v.enabled);
+    helpMarker("Sun, sky and lamps scattered by dust, haze and mist, shadowed by the scene. Off: no passes, no memory.");
+    ImGui::BeginDisabled(!v.enabled);
+    enumCombo("Shaft quality", &v.quality, static_cast<uint32_t>(gfx::VolumetricQuality::Count), gfx::volumetricQualityName);
+    {
+        const gfx::VolumetricSettings shown = gfx::resolveVolumetricQuality(v);
+        gfx::VolumetricSettings edit = shown;
+        const auto count = [](const char* label, uint32_t* target, int lowest, int highest) {
+            int number = static_cast<int>(*target);
+            if (!ImGui::SliderInt(label, &number, lowest, highest)) return false;
+            *target = static_cast<uint32_t>(std::clamp(number, lowest, highest));
+            return true;
+        };
+        bool changed = count("Resolution 1 /", &edit.resolutionDivisor, 1, 4);
+        changed |= count("Dust samples", &edit.dustSamples, 0, 64);
+        changed |= count("Haze samples", &edit.airSamples, 0, 64);
+        changed |= count("Lamp samples", &edit.lampSamples, 0, 8);
+        changed |= count("Sky samples", &edit.skySamples, 0, 8);
+        changed |= count("Filter passes", &edit.filterPasses, 0, 4);
+        if (changed) {
+            v = edit;
+            v.quality = gfx::VolumetricQuality::Custom;
+        }
+    }
+    ImGui::SliderFloat("Dust density", &v.density, 0.0f, 10.0f, "%.2f x", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Dust albedo", &v.albedo, 0.0f, 1.0f);
+    helpMarker("Share of the blocked light that is scattered on; the rest is absorbed. Household dust: about 0.95.");
+    ImGui::SliderFloat("Anisotropy (g)", &v.anisotropy, -0.95f, 0.95f);
+    helpMarker("Henyey-Greenstein. 0 scatters evenly; towards 1 shafts are brightest when looking towards the light.");
+    ImGui::SliderFloat("Sun shafts", &v.sunIntensity, 0.0f, 10.0f, "%.2f x");
+    ImGui::SliderFloat("Lamp glow", &v.lampIntensity, 0.0f, 10.0f, "%.2f x");
+    ImGui::SliderFloat("Sky shafts", &v.skyIntensity, 0.0f, 10.0f, "%.2f x");
+    ImGui::SliderFloat("Dust currents", &v.densityVariation, 0.0f, 1.0f);
+    ImGui::SliderFloat("Outdoor haze (1/m)", &v.haze, 0.0f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ImGui::Checkbox("Shafts in the weather's air", &v.weatherAir);
+    ImGui::SliderFloat("Haze range (m)", &v.range, 5.0f, 300.0f, "%.0f");
+    ImGui::Checkbox("Temporal accumulation", &v.temporal);
+    ImGui::BeginDisabled(!v.temporal);
+    int historyFrames = static_cast<int>(v.historyFrames);
+    if (ImGui::SliderInt("History (frames)", &historyFrames, 1, 64)) v.historyFrames = static_cast<uint32_t>(std::clamp(historyFrames, 1, 64));
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Dust over the whole scene", &v.sceneDust);
+    helpMarker("Used where the scene brings no dust volumes of its own.");
+    ImGui::SliderFloat("Scene dust (1/m)", &v.sceneDustDensity, 0.0f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+    ImGui::Checkbox("Scene dust only indoors", &v.sceneDustEnclosedOnly);
+    const char* const views[] = {"image", "scattered light", "transmittance"};
+    int shaftView = static_cast<int>(std::min(v.debugView, 2u));
+    if (ImGui::Combo("Shaft view", &shaftView, views, 3)) v.debugView = static_cast<uint32_t>(shaftView);
+    ImGui::EndDisabled();
+
+    gfx::CameraOpticsSettings& o = m_settings.optics;
+    ImGui::SeparatorText("Camera lens");
+    ImGui::Checkbox("Lens effects", &o.enabled);
+    ImGui::BeginDisabled(!o.enabled);
+    ImGui::SliderFloat("White balance (K)", &o.whiteBalance, 1800.0f, 15000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+    helpMarker("Colour temperature of the light that looks white. 6500 = daylight (no change). Around 3200 a fire-lit scene looks "
+               "the way a camera set to warm light records it.");
+    ImGui::Checkbox("Bloom", &o.bloom);
+    ImGui::BeginDisabled(!o.bloom);
+    ImGui::SliderFloat("Bloom strength", &o.bloomStrength, 0.0f, 0.3f, "%.3f", ImGuiSliderFlags_Logarithmic);
+    helpMarker("Share of the light the lens scatters over the image. Clean modern lenses: 0.01 - 0.02; a dusty or old one: 0.05 and more.");
+    ImGui::SliderFloat("Bloom width", &o.bloomScatter, 0.0f, 1.0f);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Lens flare", &o.lensFlare);
+    ImGui::BeginDisabled(!o.lensFlare);
+    ImGui::SliderFloat("Ghosts", &o.ghostIntensity, 0.0f, 5.0f, "%.2f");
+    helpMarker("Sunlight reflected between the lens's glass surfaces, traced through a real 50 mm f/2 lens. 1 = physical.");
+    ImGui::SliderFloat("Starburst", &o.starburst, 0.0f, 5.0f, "%.2f");
+    const char* const coatings[] = {"uncoated", "single coated", "multi-coated"};
+    int coating = static_cast<int>(std::min(o.lensCoating, 2u));
+    if (ImGui::Combo("Lens coating", &coating, coatings, 3)) o.lensCoating = static_cast<uint32_t>(coating);
+    ImGui::SliderFloat("Aperture f/", &o.fNumber, 2.0f, 22.0f, "%.1f");
+    int blades = static_cast<int>(o.apertureBlades);
+    if (ImGui::SliderInt("Aperture blades", &blades, 3, 16)) o.apertureBlades = static_cast<uint32_t>(std::clamp(blades, 3, 16));
+    ImGui::SliderFloat("Blade curvature", &o.bladeCurvature, 0.0f, 1.0f);
+    ImGui::EndDisabled();
+    ImGui::SliderFloat("Vignette", &o.vignette, 0.0f, 1.0f);
+    ImGui::SliderFloat("Chromatic aberration", &o.chromaticAberration, 0.0f, 3.0f);
+    ImGui::SliderFloat("Film grain", &o.filmGrain, 0.0f, 2.0f);
+    ImGui::EndDisabled();
 }
 
 void Application::uiShadows() {
@@ -470,6 +582,7 @@ void Application::uiTextures() {
         row("Render targets", breakdown.renderTargets);
         row("Acceleration structures", breakdown.accelerationStructures);
         row("Path tracer images", breakdown.pathTracer);
+        row("Fire and smoke", breakdown.fire);
         ImGui::EndTable();
     }
 }
@@ -680,8 +793,12 @@ void Application::uiRayTracing() {
     int mode = static_cast<int>(s.renderMode);
     if (ImGui::RadioButton("Rasterization", mode == 0)) s.renderMode = gfx::RenderMode::Raster;
     ImGui::SameLine();
+    if (ImGui::RadioButton("Hybrid (in development)", mode == 2)) s.renderMode = gfx::RenderMode::Hybrid;
+    ImGui::SameLine();
     if (ImGui::RadioButton("Path tracing", mode == 1)) s.renderMode = gfx::RenderMode::PathTraced;
-    helpMarker("Path tracing replaces the scene and shadow passes. Exposure and tone mapping still apply; FXAA does not.");
+    helpMarker("Path tracing replaces the scene and shadow passes. Exposure and tone mapping still apply; FXAA does not.\n"
+               "Hybrid is in development (docs/WERE_ROADMAP.md): it currently renders like rasterization. Its G-buffer, "
+               "motion vectors and Hi-Z can be inspected in the Debug Views tab.");
     ImGui::SliderFloat("Sun angular radius", &s.sunAngularRadius, 0.0f, 5.0f, "%.2f deg");
     helpMarker("Radius of the sun's disc (the real sun: 0.27). Used by the path tracer and by soft ray-traced shadows. "
                "0 = a point-like sun with perfectly hard shadows.");
@@ -834,10 +951,45 @@ void Application::uiRayTracing() {
     // --- denoiser ---------------------------------------------------------------------------
     ImGui::SeparatorText("Denoising and temporal reconstruction");
     gfx::DenoiserSettings& dn = pt.denoiser;
+    const bool rrAvailable = tracer.rayReconstructionAvailable();
     gfx::DenoiserBackend backend = dn.backend;
     if (enumCombo("Reconstruction", &backend, static_cast<uint32_t>(gfx::DenoiserBackend::Count), gfx::denoiserBackendName))
         dn.backend = backend;
-    helpMarker("The custom SVGF-style denoiser: temporal reprojection, variance estimation, a-trous filtering and TAA.");
+    helpMarker("DLSS Ray Reconstruction: NVIDIA's neural denoiser (NGX SDK, RTX GPUs, DLAA mode at the render "
+               "resolution) fed with the path tracer's noisy radiance and guide buffers (albedos, normal + roughness, "
+               "depth, motion, mirror hit distance). Where it is unavailable the custom SVGF-style denoiser is used.");
+    const bool rrActive = dn.backend == gfx::DenoiserBackend::DlssRayReconstruction && rrAvailable;
+    if (dn.backend == gfx::DenoiserBackend::DlssRayReconstruction && !rrAvailable)
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "DLSS-RR unavailable: %s. Using the custom denoiser.",
+                           tracer.rayReconstructionStatus().c_str());
+    if (rrActive) {
+        static const uint32_t kPresets[] = {0, 4, 5, 6};
+        static const char* const kPresetNames[] = {"Driver default", "D (measured best here)", "E", "F"};
+        int presetIndex = 0;
+        for (int i = 0; i < 4; ++i)
+            if (kPresets[i] == dn.rrPreset) presetIndex = i;
+        if (ImGui::Combo("DLSS-RR preset", &presetIndex, kPresetNames, 4)) dn.rrPreset = kPresets[presetIndex];
+        helpMarker("Render preset of the network. D scored best on the quality benchmark (PSNR / temporal error while "
+                   "moving); E flickers least on a still camera; the driver default is F at the time of writing. "
+                   "Changing it recreates the feature (history restarts).");
+        static const float kScales[] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
+        static const char* const kScaleNames[] = {"DLAA (native, 100%)", "Quality (67%)", "Balanced (58%)",
+                                                  "Performance (50%)", "Ultra Performance (33%)"};
+        int scaleIndex = 0;
+        for (int i = 1; i < 5; ++i)
+            if (std::abs(kScales[i] - dn.rrRenderScale) < std::abs(kScales[scaleIndex] - dn.rrRenderScale)) scaleIndex = i;
+        if (ImGui::Combo("DLSS-RR upscaling", &scaleIndex, kScaleNames, 5)) dn.rrRenderScale = kScales[scaleIndex];
+        helpMarker("Traces rays at a fraction of the output resolution per axis and lets DLSS-RR reconstruct the full "
+                   "image. Ray dispatch cost scales with the pixel count: Quality traces about 45% of the rays, "
+                   "Performance 25%. Changing it reallocates the path tracer images (history restarts).");
+        if (tracer.rayReconstructionActive()) {
+            const VkExtent2D re = tracer.renderExtent();
+            ImGui::Text("Tracing at %ux%u", re.width, re.height);
+        }
+        if (tracer.rayReconstructionActive())
+            ImGui::Text("DLSS-RR %.3f ms, %.0f MiB (guide images + NGX)", gpu.averageMs("DLSS Ray Reconstruction"),
+                        static_cast<double>(tracer.rayReconstructionBytes()) / 1048576.0);
+    }
     ImGui::Checkbox("Denoising (spatial a-trous filter)", &dn.spatial);
     ImGui::SameLine();
     ImGui::Checkbox("Temporal accumulation", &dn.temporal);
@@ -845,13 +997,15 @@ void Application::uiRayTracing() {
                "reprojected across camera motion, no spatial filter. Denoising only: one frame, filtered. Both: SVGF-style "
                "reconstruction. A still camera converges to the reference in all temporal modes.");
     ImGui::BeginDisabled(!dn.spatial && !dn.temporal);
+    ImGui::BeginDisabled(rrActive);
+    if (rrActive) ImGui::TextDisabled("Custom denoiser settings (inactive while DLSS Ray Reconstruction is used):");
     if (ImGui::Checkbox("Separate specular signal (experimental)", &dn.specularSignal)) {}
     helpMarker("Denoise the light of the specular lobe separately: reprojected through the reflected point and filtered "
                "within the reflection's footprint. Measured: no gain on the bundled scenes (<= 3 % glossy pixels) for "
                "2.5-5 ms more ray dispatch, hence off.");
     ImGui::SameLine();
     ImGui::Checkbox("Halton jitter", &dn.haltonJitter);
-    helpMarker("One Halton sub-pixel offset per frame for the whole image instead of a random offset "
+    helpMarker("One Halton sub-pixel offset per frame for the whole image (as DLSS-RR needs) instead of a random offset "
                "per pixel. Measured within noise of the default.");
     gfx::DenoiserQuality quality = dn.quality;
     if (enumCombo("Denoiser quality", &quality, static_cast<uint32_t>(gfx::DenoiserQuality::Count), gfx::denoiserQualityName))
@@ -894,6 +1048,7 @@ void Application::uiRayTracing() {
     if (ImGui::Button("Motion")) s.debugView = gfx::DebugView::MotionVectors;
     ImGui::EndDisabled();
     ImGui::EndDisabled();
+    ImGui::EndDisabled();
 
     // --- performance (measured) -------------------------------------------------------------
     ImGui::SeparatorText("Ray tracing performance (GPU timestamps)");
@@ -902,7 +1057,7 @@ void Application::uiRayTracing() {
     const float accumulateMs = gpu.averageMs("Accumulation");
     if (stats.pathTraced && stats.pathTracerFrameSamples > 0 && dispatchMs > 0.0f && tracer.reconstructing()) {
         ImGui::Text("Path tracing %.3f ms: ray dispatch %.3f ms", pathMs, dispatchMs);
-        static const char* const kPasses[] = {"Denoise Temporal", "Denoise Variance", "Denoise A-Trous 1", "Denoise A-Trous 2",
+        static const char* const kPasses[] = {"DLSS Ray Reconstruction", "Denoise Temporal", "Denoise Variance", "Denoise A-Trous 1", "Denoise A-Trous 2",
                                               "Denoise A-Trous 3", "Denoise A-Trous 4", "Denoise A-Trous 5", "Denoise A-Trous 6",
                                               "Denoise A-Trous 7", "Denoise A-Trous 8", "Denoise Composite", "TAA"};
         float reconstruction = 0.0f;
@@ -914,7 +1069,7 @@ void Application::uiRayTracing() {
         }
         ImGui::Text("Reconstruction total %.3f ms", reconstruction);
         const gfx::DenoiserStats& ds = tracer.denoiserStats();
-        if (ds.valid)
+        if (ds.valid && !tracer.rayReconstructionActive())
             ImGui::Text("History reused %.1f %% of surface pixels (disoccluded %.1f %%), mean history %.1f frames",
                         100.0 * ds.reusedPixels / ds.surfacePixels, 100.0 * (ds.surfacePixels - ds.reusedPixels) / ds.surfacePixels,
                         ds.meanHistory);
@@ -1137,7 +1292,7 @@ void Application::uiExploration() {
         if (ImGui::Button("Load scene")) m_pendingScene = m_sceneChoices[static_cast<size_t>(selected)].second;
         ImGui::EndDisabled();
         helpMarker("Replaces the scene (blocks for a few seconds; the Bistro takes longest). Audio keeps playing. "
-                   "Scenes are found next to the source tree: Intel Sponza and the Bistro_v5_2 FBX files.");
+                   "Scenes are found in assets/scenes: Intel Sponza and the Bistro_v5_2 FBX files.");
         if (!m_sceneStatus.empty()) ImGui::TextDisabled("%s", m_sceneStatus.c_str());
         if (m_collision.valid())
             ImGui::TextDisabled("Collision: %u triangles (%u non-opaque left out), %.0f MiB, built in %.0f ms", m_collision.triangleCount(),

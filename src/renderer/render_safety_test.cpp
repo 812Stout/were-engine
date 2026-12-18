@@ -1,6 +1,7 @@
 #include "renderer/render_safety_test.h"
 #include "core/application.h"
 #include "debug/gpu_profiler.h"
+#include "renderer/ray_reconstruction.h"
 
 #include <glm/gtc/packing.hpp>
 #include <chrono>
@@ -60,29 +61,47 @@ int runRenderSafetyTest() {
         finiteStored &= std::isfinite(stored.x) && std::isfinite(stored.y);
     }
     check(finiteStored, "50,000 reprojections stay finite after actual half conversion");
-    check(DenoiserSettings{}.backend == DenoiserBackend::Custom,
-          "fresh settings default to the custom denoiser");
+    check(DenoiserSettings{}.backend == DenoiserBackend::DlssRayReconstruction,
+          "fresh settings default to DLSS Ray Reconstruction");
     check(!core::AppOptions{}.gpuDiagnostics && !ContextDesc{}.gpuDiagnostics && !VulkanContext{}.gpuDiagnostics,
           "extra diagnostics default off without changing denoiser selection");
     // Exercise the real settings serializer in an isolated temporary directory, never the user's INI.
     const auto directory = std::filesystem::temp_directory_path() /
         ("were-render-safety-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directory(directory)) throw std::runtime_error("Cannot create isolated settings test directory");
-    {
+    for (DenoiserBackend backend : {DenoiserBackend::Custom, DenoiserBackend::DlssRayReconstruction}) {
         DenoiserSettings saved;
-        saved.backend = DenoiserBackend::Custom;
-        saved.temporal = false;
+        saved.backend = backend;
+        saved.rrPreset = 5;
         core::SettingsFile file;
         file.addEnum("denoiser.backend", &saved.backend, static_cast<uint32_t>(DenoiserBackend::Count));
-        file.add("denoiser.temporal", &saved.temporal);
-        const auto path = directory / "custom.ini";
+        file.add("denoiser.rr_preset", &saved.rrPreset, 0u, 6u);
+        const auto path = directory / (backend == DenoiserBackend::Custom ? "custom.ini" : "dlss.ini");
         const bool wrote = file.save(path);
-        saved.temporal = true;
-        check(wrote && file.load(path) && saved.backend == DenoiserBackend::Custom && !saved.temporal,
-              "saved denoiser settings override defaults");
+        saved.backend = backend == DenoiserBackend::Custom ? DenoiserBackend::DlssRayReconstruction : DenoiserBackend::Custom;
+        saved.rrPreset = 4;
+        check(wrote && file.load(path) && saved.backend == backend && saved.rrPreset == 5,
+              backend == DenoiserBackend::Custom ? "saved custom backend and preset override defaults" :
+                                                  "saved DLSS backend and preset override defaults");
         std::filesystem::remove(path);
     }
     std::filesystem::remove(directory);
+    // No Vulkan function is loaded: the genuine no-ray-tracing capability check returns before NGX.
+    VulkanContext context;
+    RayReconstruction rr;
+    rr.init(context, {});
+    check(!rr.available() && !rr.allocated(), "hardware without ray tracing initializes no NGX feature or guide resources");
+    prof::GpuProfiler profiler;
+    bool threw = false;
+    bool reachedConsumer = false;
+    try {
+        rr.record(VK_NULL_HANDLE, {}, profiler);
+        reachedConsumer = true;
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw && !reachedConsumer, "unavailable evaluation aborts before a caller can consume the output");
+    rr.shutdown();
     std::printf("Render safety: %d checks, %d failed (CPU only)\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -1,0 +1,82 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Decodes the raster G-buffer / Hi-Z into the HDR target for the G-buffer debug views
+// (raster_gbuffer.h). Encodings match the forward debug views of surface.glsl (pow 2.2, shown
+// through tone-mapping mode 1), so a forward view and its G-buffer view can be compared numerically.
+
+#include "gbuffer_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D gNormal;
+layout(set = 0, binding = 1) uniform sampler2D gMaterial;
+layout(set = 0, binding = 2) uniform sampler2D gMotion;
+layout(set = 0, binding = 3) uniform sampler2D hiz;
+layout(set = 0, binding = 4) uniform sampler2D previousHiz;
+layout(set = 0, binding = 5) uniform sampler2D depthBuffer;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outImage;
+
+layout(push_constant) uniform Push {
+    mat4 invViewProj;
+    vec4 cameraPosition;
+    uvec4 params; // mode, Hi-Z level, width, height
+} pc;
+
+const uint MODE_NORMAL = 1u;
+const uint MODE_ROUGHNESS = 2u;
+const uint MODE_BASE_COLOR = 3u;
+const uint MODE_METALLIC = 4u;
+const uint MODE_OCCLUSION = 5u;
+const uint MODE_MOTION = 6u;
+const uint MODE_HIZ_MIN = 7u;
+const uint MODE_HIZ_MAX = 8u;
+const uint MODE_HIZ_PREVIOUS = 9u;
+
+// Same ramp as depthViewColor() in common.glsl (white at the camera, black beyond ~120 units).
+vec3 distanceColor(float distance) {
+    float t = clamp(log2(1.0 + distance) / 7.0, 0.0, 1.0);
+    return vec3(pow(1.0 - t, 2.2));
+}
+
+float distanceAt(vec2 uv, float depth) {
+    vec4 world = pc.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return length(world.xyz / world.w - pc.cameraPosition.xyz);
+}
+
+vec3 hue(float h) {
+    return clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.params.zw);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    uint mode = pc.params.x;
+    float depth = texelFetch(depthBuffer, p, 0).r;
+    bool sky = depth >= 1.0;
+    vec4 n = texelFetch(gNormal, p, 0);
+    vec4 m = texelFetch(gMaterial, p, 0);
+    vec3 color = vec3(0.0);
+
+    if (mode == MODE_NORMAL) color = sky ? vec3(0.0) : pow(decodeOctahedral(n.xy) * 0.5 + 0.5, vec3(2.2));
+    else if (mode == MODE_ROUGHNESS) color = vec3(pow(n.z, 2.2));
+    else if (mode == MODE_BASE_COLOR) color = m.rgb;
+    else if (mode == MODE_METALLIC) color = vec3(pow(m.a, 2.2));
+    else if (mode == MODE_OCCLUSION) color = vec3(pow(n.w, 2.2));
+    else if (mode == MODE_MOTION) {
+        vec2 motionPixels = texelFetch(gMotion, p, 0).xy * vec2(size);
+        float len = length(motionPixels);
+        // Direction as hue, length as brightness (1 px dim, 16 px and more full).
+        color = len < 1e-3 ? vec3(0.0) : hue(atan(motionPixels.y, motionPixels.x) / 6.2831853 + 0.5) * clamp(log2(1.0 + len) / 4.0, 0.05, 1.0);
+        color = pow(color, vec3(2.2));
+    } else if (mode == MODE_HIZ_MIN || mode == MODE_HIZ_MAX || mode == MODE_HIZ_PREVIOUS) {
+        int level = mode == MODE_HIZ_PREVIOUS ? 0 : int(pc.params.y);
+        ivec2 levelSize = textureSize(hiz, level);
+        ivec2 q = hizTexel(p, level, levelSize);
+        vec2 v = mode == MODE_HIZ_PREVIOUS ? texelFetch(previousHiz, q, 0).rg : texelFetch(hiz, q, level).rg;
+        float d = mode == MODE_HIZ_MAX ? v.g : v.r;
+        color = d >= 1.0 ? vec3(0.02, 0.0, 0.04) : distanceColor(distanceAt(uv, d));
+    }
+    imageStore(outImage, p, vec4(color, 1.0));
+}

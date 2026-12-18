@@ -102,13 +102,24 @@ float sceneDistance(ivec2 pixel, vec2 size) {
     return imageLoad(sceneDistanceImage, pixel).r;
 }
 
+// Volumetric lighting (volumetric_trace.comp) scatters the key light in the air closer than
+// cloudMisc.w metres itself, shadowed by the scene. The share that is left for this pass, averaged
+// over [t0, t1]: the integral of smoothstep(0.7 R, R, t) has a closed form, so no noise is added.
+float keyLightShareLeft(float t0, float t1) {
+    float R = weather.cloudMisc.w;
+    if (R <= 0.0) return 1.0;
+    float a = 0.7 * R, w = 0.3 * R;
+    vec2 x = (vec2(t0, t1) - a) / w;
+    vec2 c = clamp(x, 0.0, 1.0);
+    vec2 F = c * c * c - 0.5 * c * c * c * c + max(x - 1.0, 0.0);
+    return clamp((F.y - F.x) * w / max(t1 - t0, 1e-4), 0.0, 1.0);
+}
+
 // Air and fog between the camera and a surface 'distance' metres away along d.
 void aerialPerspective(vec3 d, float pathLength, float jitter, out vec3 inscatter, out vec3 transmittance) {
     inscatter = vec3(0.0);
     transmittance = vec3(1.0);
     vec3 o = planetCamera();
-    float nu = dot(d, weather.sunDirection.xyz);
-    vec3 hazeAmbient = skyAverageRadiance();
     const int kSteps = 8;
     float ws = weather.cameraPosition.w;
     for (int i = 0; i < kSteps; ++i) {
@@ -118,10 +129,12 @@ void aerialPerspective(vec3 d, float pathLength, float jitter, out vec3 inscatte
         float dt = t1 - t0;
         vec3 p = o + d * t;
         AirSample a = airAt(length(p) - kPlanetRadius);
-        // Under a roof: no direct sun / moonlight, little sky light.
+        // Under a roof: no direct sun / moonlight, a quarter of the sky light (the higher orders).
         bool outdoors = hydroOpenSky(weather.cameraPosition.xyz + d * (t * ws));
-        vec3 S = airInscatterAll(a, p, d, outdoors ? cloudLightVisibility(p, 0) : 0.0, outdoors ? cloudLightVisibility(p, 1) : 0.0,
-                                 hazeAmbient * (outdoors ? 1.0 : 0.25));
+        float left = keyLightShareLeft(t0, t1);
+        vec2 key = keyLight() == 0 ? vec2(left, 1.0) : vec2(1.0, left);
+        vec3 S = outdoors ? airInscatterAll(a, p, d, cloudLightVisibility(p, 0) * key.x, cloudLightVisibility(p, 1) * key.y)
+                          : airMultipleScattering(a, p) * 0.25 + airScattering(a) * artificialLightField(length(p) - kPlanetRadius);
         vec3 Tstep = exp(-a.extinction * dt);
         inscatter += transmittance * (S - S * Tstep) / max(a.extinction, vec3(1e-9));
         transmittance *= Tstep;
@@ -318,7 +331,7 @@ vec3 weatherDebugColour(uint mode, ivec2 pixel, vec2 size, vec3 d, bool sky, flo
     // dimmed. Direct / indirect: the rasterizer's weather shading already split the light.
     if (mode == WEATHER_DEBUG_STARS || mode == WEATHER_DEBUG_MILKY_WAY || mode == WEATHER_DEBUG_MOON || mode == WEATHER_DEBUG_SKYGLOW)
         return sky ? colour : (mode == WEATHER_DEBUG_SKYGLOW ? inscatter : colour * 0.1);
-    if (mode == WEATHER_DEBUG_DIRECT || mode == WEATHER_DEBUG_INDIRECT) return sky ? colour * 0.25 : colour;
+    if (mode == WEATHER_DEBUG_DIRECT || mode == WEATHER_DEBUG_INDIRECT) return colour; // the clouds split their light too (clouds.glsl)
     if (mode == WEATHER_DEBUG_SUN_TRANSMITTANCE) {
         // Cloud transmittance of the sun's beam (heat: black 0 .. white 1). Geometry: at the
         // surface (cloud shadow map + statistical far field); sky: below the cloud base where the
@@ -357,19 +370,19 @@ vec3 weatherDebugColour(uint mode, ivec2 pixel, vec2 size, vec3 d, bool sky, flo
     if (mode == WEATHER_DEBUG_CLOUD_COVERAGE || mode == WEATHER_DEBUG_HISTORY) {
         if (!sky) return colour * 0.25; // dimmed scene
         if (mode == WEATHER_DEBUG_CLOUD_COVERAGE) {
-            // Weather maps where the view ray crosses the middle of the cloud layer: presence as
-            // brightness, the local cloud type as hue (blue stratus, green stratocumulus, yellow
-            // cumulus, red cumulonimbus), column depth as saturation.
+            // Weather map of the lowest layer where the view ray crosses its middle: presence as
+            // brightness, the local cloud type as hue (blue stratus, green stratocumulus / altocumulus,
+            // yellow cumulus, red cumulonimbus), column depth as saturation.
+            if (cloudLayerCount() == 0) return vec3(0.0);
             vec3 o = planetCamera();
-            float mid = 0.5 * (weather.cloudLayer.x + weather.cloudLayer.y);
+            float mid = 0.5 * (layerBase(0) + layerTop(0));
             vec2 hit = raySphere(o, d, kPlanetRadius + mid);
             float t = hit.y;
             if (!(t > 0.0)) return vec3(0.0);
-            vec2 q = cloudSpace(o + d * t);
-            vec4 wm = sampleWeatherMap(q);
-            vec4 wb = textureLod(weatherMap2, weatherMapUv(q), 0.0);
-            vec3 hue = wb.g < 0.2 ? vec3(0.2, 0.4, 1.0) : wb.g < 0.45 ? vec3(0.2, 1.0, 0.3) : wb.g < 0.75 ? vec3(1.0, 0.9, 0.2) : vec3(1.0, 0.25, 0.15);
-            float depth = wSaturate((wm.g - wb.r) * 2.0);
+            vec2 q = layerCloudSpace(o + d * t, 0);
+            vec4 wm = sampleWeatherMap(0, q);
+            vec3 hue = wm.a < 0.2 ? vec3(0.2, 0.4, 1.0) : wm.a < 0.45 ? vec3(0.2, 1.0, 0.3) : wm.a < 0.75 ? vec3(1.0, 0.9, 0.2) : vec3(1.0, 0.25, 0.15);
+            float depth = wSaturate((wm.g - wm.b) * 2.0);
             return mix(vec3(0.03), mix(vec3(0.8), hue, 0.3 + 0.7 * depth), wSaturate(wm.r)) * weather.fog.w;
         }
         // History: green = marched this frame (brighter = larger temporal correction), blue =

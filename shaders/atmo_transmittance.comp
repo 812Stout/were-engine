@@ -1,0 +1,114 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Spectral transmittance lookup tables (replaces weather_lut.comp, 2026-12-02).
+//
+// For each (altitude, zenith cosine) texel (Bruneton parameterisation, weather_common.glsl) the optical
+// depth to the top of the atmosphere is integrated for 48 wavelengths (360-830 nm, 10 nm):
+//   molecules  beta_R(lambda) = 1.24062e-6 / lambda[um]^4 per metre at sea level (Bruneton 2017), 8 km scale height
+//   aerosols   turbidity x (3.996e-6 scattering + 0.444e-6 absorption) x (lambda / 550 nm)^-alpha, 1.2 km scale
+//              height (Hillaire 2020 values at turbidity 1; Angstrom exponent alpha, ~1.3 for continental air)
+//   ozone      cross-section of the Chappuis band (Bruneton 2017 table, 293 K) x number density (column in
+//              Dobson units over a 30 km tent profile centred at 25 km)
+//   mist, falling precipitation  grey (weather_common.glsl airAt)
+// and converted to linear sRGB by integrating against the solar spectrum (ASTM E-490, as tabulated by
+// Bruneton 2017) and the CIE 1931 2-degree observer (multi-lobe fit, Wyman, Sloan & Shirley 2013):
+//   T_c   = sum E(l) T(l) w_c(l) / sum E(l) w_c(l)                      (transmittanceLut)
+//   R_c   = sum E(l) T(l) beta_R(l) w_c(l) / sum E(l) w_c(l) / beta_R,c  (rayleighLut)
+// with w_c the sRGB colour matching functions. T_c is the exact colour of the transmitted sunlight (a
+// 3-wavelength model gets the low sun's green 40-90 % too dark and its luminance 1.5-2.6x off:
+// ATMOSPHERE_OVERHAUL_REPORT.md sec. 2); R_c makes Rayleigh single scattering exact per band. Negative
+// channels (sunlight more saturated than sRGB at the planet's limb) are clipped to 0.
+
+#include "weather_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 10, rgba32f) uniform writeonly image2D transmittanceOut;
+layout(set = 0, binding = 22, rgba32f) uniform writeonly image2D rayleighOut;
+
+const int kWavelengths = 48;
+const float kSolar[48] = float[](
+    1.11776, 1.14259, 1.01249, 1.14716, 1.72765, 1.73054, 1.6887, 1.61253,
+    1.91198, 2.03474, 2.02042, 2.02212, 1.93377, 1.95809, 1.91686, 1.8298,
+    1.8685, 1.8931, 1.85149, 1.8504, 1.8341, 1.8345, 1.8147, 1.78158, 1.7533,
+    1.6965, 1.68194, 1.64654, 1.6048, 1.52143, 1.55622, 1.5113, 1.474, 1.4482,
+    1.41018, 1.36775, 1.34188, 1.31429, 1.28303, 1.26758, 1.2367, 1.2082,
+    1.18737, 1.14683, 1.12362, 1.1058, 1.07124, 1.04992);
+const float kOzoneCrossSection[48] = float[]( // m^2 per molecule
+    1.18e-27, 2.182e-28, 2.818e-28, 6.636e-28, 1.527e-27, 2.763e-27, 5.52e-27,
+    8.451e-27, 1.582e-26, 2.316e-26, 3.669e-26, 4.924e-26, 7.752e-26, 9.016e-26,
+    1.48e-25, 1.602e-25, 2.139e-25, 2.755e-25, 3.091e-25, 3.5e-25, 4.266e-25,
+    4.672e-25, 4.398e-25, 4.701e-25, 5.019e-25, 4.305e-25, 3.74e-25, 3.215e-25,
+    2.662e-25, 2.238e-25, 1.852e-25, 1.473e-25, 1.209e-25, 9.423e-26, 7.455e-26,
+    6.566e-26, 5.105e-26, 4.15e-26, 4.228e-26, 3.237e-26, 2.451e-26, 2.801e-26,
+    2.534e-26, 1.624e-26, 1.465e-26, 2.078e-26, 1.383e-26, 7.105e-27);
+
+float lobe(float x, float mu, float s1, float s2) {
+    float s = x < mu ? s1 : s2;
+    float t = (x - mu) / s;
+    return exp(-0.5 * t * t);
+}
+// CIE 1931 colour matching functions -> linear sRGB (Rec. 709 primaries, D65).
+vec3 srgbMatching(float l) {
+    float x = 1.056 * lobe(l, 599.8, 37.9, 31.0) + 0.362 * lobe(l, 442.0, 16.0, 26.7) - 0.065 * lobe(l, 501.1, 20.4, 26.2);
+    float y = 0.821 * lobe(l, 568.8, 46.9, 40.5) + 0.286 * lobe(l, 530.9, 16.3, 31.1);
+    float z = 1.217 * lobe(l, 437.0, 11.8, 36.0) + 0.681 * lobe(l, 459.0, 26.0, 13.8);
+    return vec3(3.2406 * x - 1.5372 * y - 0.4986 * z, -0.9689 * x + 1.8758 * y + 0.0415 * z, 0.0557 * x - 0.2040 * y + 1.0570 * z);
+}
+
+void main() {
+    ivec2 size = imageSize(transmittanceOut);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    // Inverse of transmittanceUv (texel centres map to the table's ends).
+    float xMu = (float(pixel.x)) / float(size.x - 1);
+    float xR = (float(pixel.y)) / float(size.y - 1);
+    float H = sqrt(kAtmosphereTop * kAtmosphereTop - kPlanetRadius * kPlanetRadius);
+    float rho = H * xR;
+    float r = sqrt(rho * rho + kPlanetRadius * kPlanetRadius);
+    float dMin = kAtmosphereTop - r;
+    float dMax = rho + H;
+    float d = dMin + xMu * (dMax - dMin);
+    float mu = d <= 0.0 ? 1.0 : clamp((H * H - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0);
+
+    // Density integrals along the path (Gauss-free midpoint rule, 96 steps).
+    float b = r * mu;
+    float len = max(-b + sqrt(max(b * b - (r * r - kAtmosphereTop * kAtmosphereTop), 0.0)), 0.0);
+    const int kSteps = 96;
+    float dt = len / float(kSteps);
+    float molecules = 0.0, aerosols = 0.0, ozone = 0.0, grey = 0.0;
+    float precipTop = weather.cloudLayer.x;
+    for (int i = 0; i < kSteps; ++i) {
+        float t = (float(i) + 0.5) * dt;
+        float h = sqrt(r * r + t * t + 2.0 * r * mu * t) - kPlanetRadius;
+        h = max(h, 0.0);
+        molecules += exp(-h / kRayleighScaleHeight) * dt;
+        aerosols += exp(-h / kMieScaleHeight) * dt;
+        ozone += ozoneDensity(h) * dt;
+        grey += (weather.fog.x * exp(-h / max(weather.fog.y, 1.0)) +
+                 (weather.precipitation2.x + weather.precipitation2.y) * (1.0 - smoothstep(precipTop - 150.0, precipTop, h))) * dt;
+    }
+    float turbidity = weather.atmosphereParams.x;
+    float alpha = weather.mieScattering.w;
+    // Peak ozone number density: column (DU x 2.687e20 molecules / m^2) over the tent's 15 km equivalent width.
+    float ozonePeak = weather.atmosphereParams.y * 2.687e20 / 15000.0;
+
+    vec3 sumT = vec3(0.0), sumR = vec3(0.0), sumE = vec3(0.0);
+    for (int k = 0; k < kWavelengths; ++k) {
+        float l = 360.0 + 10.0 * float(k);
+        float um = l * 1e-3;
+        float betaR = 1.24062e-6 / (um * um * um * um);
+        float angstrom = pow(l / 550.0, -alpha);
+        float betaM = turbidity * (3.996e-6 + 0.444e-6) * angstrom;
+        float tau = betaR * molecules + betaM * aerosols + kOzoneCrossSection[k] * ozonePeak * ozone + grey;
+        float T = exp(-min(tau, 80.0));
+        vec3 w = srgbMatching(l) * kSolar[k];
+        sumT += w * T;
+        sumR += w * (T * betaR);
+        sumE += w;
+    }
+    vec3 transmittance = max(sumT / sumE, vec3(0.0));
+    vec3 rayleighWeighted = max(sumR / sumE / max(weather.rayleighScattering.rgb, vec3(1e-12)), vec3(0.0));
+    imageStore(transmittanceOut, pixel, vec4(transmittance, 1.0));
+    imageStore(rayleighOut, pixel, vec4(rayleighWeighted, 1.0));
+}

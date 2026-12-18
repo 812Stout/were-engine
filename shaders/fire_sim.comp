@@ -1,0 +1,351 @@
+#version 460
+// GPU combustion and smoke solver for one simulated fire volume (gfx::FireSimulation). One source,
+// compiled once per pass (PASS_*, CMakeLists.txt):
+//
+//   SOLID        which cell faces the scene's geometry blocks (ray queries against the TLAS)
+//   ADVECT_VEL   velocity:  V -> Vtmp          semi-Lagrangian predictor, second order trace
+//   MACCORMACK_VEL          V, Vtmp -> curl    error-compensated, limited (the curl image as scratch)
+//   ADVECT_SCL   scalars:   S -> Shat          semi-Lagrangian predictor
+//   MACCORMACK   scalars:   S, Shat -> Stmp    error-compensated, limited (Selle et al. 2008)
+//   REACT        Stmp -> S, curl -> V          burner, combustion, cooling, buoyancy, turbulence
+//   CURL         V -> curl
+//   CONFINE      V += vorticity confinement (Fedkiw, Stam & Jensen 2001)
+//   DIVERGENCE   V, S -> divergence            minus the expansion of burning gas
+//   PRESSURE     red-black SOR sweep           (push.parity selects the colour)
+//   PROJECT      V -= grad p
+//   CLEAR        every field to rest
+//
+// Grid: staggered (MAC). V.xyz of cell c are the velocities (m/s) through its -x, -y and -z faces;
+// scalars sit at cell centres: S = (temperature above ambient in K, fuel, smoke, heat release).
+// The floor (y = 0) is solid, the other sides are open (p = 0). Every loop is bounded.
+
+#ifdef PASS_SOLID
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0, std140) uniform Sim {
+    mat4 localToWorld;   // metres in the box (origin at its minimum corner) -> world
+    vec4 grid;           // xyz = cells, w = cell size (m)
+    vec4 time;           // x = dt (s), y = time (s), z = seed, w = world units per metre
+    vec4 burner;         // xy = centre (m, local x z), z = radius (m), w = fuel rate
+    vec4 combustion;     // x = flame temperature rise (K), y = burn rate (1/s), z = cooling, w = smoke yield
+    vec4 flow;           // x = buoyancy, y = expansion, z = vorticity, w = turbulence
+    vec4 wind;           // xyz = m/s (local), w = smoke dissipation (1/s)
+    vec4 misc;           // x = ambient temperature (K), y = SOR relaxation
+} sim;
+
+layout(set = 0, binding = 1) uniform sampler3D velocity;
+layout(set = 0, binding = 2, rgba16f) uniform image3D velocityImage;
+layout(set = 0, binding = 3) uniform sampler3D velocityTmp;
+layout(set = 0, binding = 4, rgba16f) uniform image3D velocityTmpImage;
+layout(set = 0, binding = 5) uniform sampler3D scalars;
+layout(set = 0, binding = 6, rgba16f) uniform image3D scalarsImage;
+layout(set = 0, binding = 7) uniform sampler3D scalarsHat;
+layout(set = 0, binding = 8, rgba16f) uniform image3D scalarsHatImage;
+layout(set = 0, binding = 9) uniform sampler3D scalarsTmp;
+layout(set = 0, binding = 10, rgba16f) uniform image3D scalarsTmpImage;
+layout(set = 0, binding = 11, r32f) uniform image3D pressureImage;
+layout(set = 0, binding = 12, r32f) uniform image3D divergenceImage;
+layout(set = 0, binding = 13, r32ui) uniform uimage3D solidImage; // bits 0-2: the -x -y -z face is blocked, 3-5: the +x +y +z face
+layout(set = 0, binding = 14, rgba16f) uniform image3D curlImage;
+#ifdef PASS_SOLID
+layout(set = 0, binding = 15) uniform accelerationStructureEXT sceneTlas;
+#endif
+
+layout(push_constant) uniform Push { uint parity; } push;
+
+const float kGravity = 9.81;
+const float kMaxSpeed = 40.0; // m/s: far above any flame here; keeps a bad step from exploding
+
+ivec3 cells() { return ivec3(sim.grid.xyz); }
+bool inside(ivec3 c) { return all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, cells())); }
+uint solidFaces(ivec3 c) { return inside(c) ? imageLoad(solidImage, c).r : 0u; }
+
+// Velocity of the tmp or main field at a point given in cell coordinates (cell c spans [c, c + 1)).
+vec3 faceVelocity(sampler3D field, vec3 p) {
+    vec3 inv = 1.0 / sim.grid.xyz;
+    return vec3(textureLod(field, (p + vec3(0.5, 0.0, 0.0)) * inv, 0.0).x,
+                textureLod(field, (p + vec3(0.0, 0.5, 0.0)) * inv, 0.0).y,
+                textureLod(field, (p + vec3(0.0, 0.0, 0.5)) * inv, 0.0).z);
+}
+
+// Where the fluid at p was 'cellsPerSpeed' (dt / h) earlier, midpoint rule.
+vec3 traceBack(vec3 p, float k) {
+    vec3 mid = p - 0.5 * k * faceVelocity(velocity, p);
+    return p - k * faceVelocity(velocity, mid);
+}
+
+vec4 sampleScalars(sampler3D field, vec3 p) {
+    // Outside the open sides there is clean ambient air.
+    vec3 uvw = p / sim.grid.xyz;
+    if (any(lessThan(uvw.xz, vec2(0.0))) || any(greaterThan(uvw.xz, vec2(1.0))) || uvw.y > 1.0) return vec4(0.0);
+    return textureLod(field, uvw, 0.0);
+}
+
+// --- noise (divergence free, for the turbulence the grid cannot resolve) ------------------------
+
+uvec3 hash3(uvec3 v) { // pcg3d, Jarzynski & Olano 2020
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
+vec3 gradientAt(ivec3 c) { return vec3(hash3(uvec3(c + 32768) + uvec3(uint(sim.time.z) * 7919u)) >> 8u) / 8388608.0 - 1.0; }
+vec3 potential(vec3 p) { // three decorrelated gradient noises
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 sum = vec3(0.0);
+    for (int n = 0; n < 8; ++n) {
+        ivec3 o = ivec3(n & 1, (n >> 1) & 1, n >> 2);
+        vec3 g = gradientAt(i + o);
+        vec3 d = f - vec3(o);
+        vec3 b = mix(1.0 - w, w, vec3(o));
+        sum += b.x * b.y * b.z * vec3(dot(g, d), dot(g.yzx, d), dot(g.zxy, d));
+    }
+    return sum;
+}
+vec3 curlNoise(vec3 p) {
+    const float e = 0.1;
+    vec3 dx = potential(p + vec3(e, 0, 0)) - potential(p - vec3(e, 0, 0));
+    vec3 dy = potential(p + vec3(0, e, 0)) - potential(p - vec3(0, e, 0));
+    vec3 dz = potential(p + vec3(0, 0, e)) - potential(p - vec3(0, 0, e));
+    return vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) / (2.0 * e);
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    ivec3 n = cells();
+    if (any(greaterThanEqual(c, n))) return;
+    float h = sim.grid.w;
+    float dt = sim.time.x;
+
+#if defined(PASS_CLEAR)
+    imageStore(velocityImage, c, vec4(0.0));
+    imageStore(velocityTmpImage, c, vec4(0.0));
+    imageStore(scalarsImage, c, vec4(0.0));
+    imageStore(scalarsHatImage, c, vec4(0.0));
+    imageStore(scalarsTmpImage, c, vec4(0.0));
+    imageStore(pressureImage, c, vec4(0.0));
+    imageStore(divergenceImage, c, vec4(0.0));
+    imageStore(curlImage, c, vec4(0.0));
+    imageStore(solidImage, c, uvec4(c.y == 0 ? 2u : 0u));
+
+#elif defined(PASS_SOLID)
+    // A face is blocked when scene geometry lies between the centres of the cells it separates.
+    uint bits = c.y == 0 ? 2u : 0u;
+    vec3 centre = (vec3(c) + 0.5) * h;
+    for (int face = 0; face < 6; ++face) {
+        int axis = face % 3;
+        bool upper = face > 2;
+        if (upper ? c[axis] == n[axis] - 1 : c[axis] == 0) continue;
+        // Both cells trace the same segment, so they agree.
+        vec3 from = centre, to = centre;
+        if (upper) to[axis] += h;
+        else from[axis] -= h;
+        vec3 a = (sim.localToWorld * vec4(from, 1.0)).xyz;
+        vec3 b = (sim.localToWorld * vec4(to, 1.0)).xyz;
+        vec3 d = b - a;
+        float len = length(d);
+        if (!(len > 1e-6)) continue;
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, sceneTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xFFu, a, 0.0, d / len, len);
+        while (rayQueryProceedEXT(query)) {}
+        if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) bits |= 1u << face;
+    }
+    imageStore(solidImage, c, uvec4(bits));
+
+#elif defined(PASS_ADVECT_VEL)
+    float k = dt / h;
+    vec3 result;
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 p = vec3(c) + 0.5;
+        p[axis] -= 0.5;
+        result[axis] = faceVelocity(velocity, traceBack(p, k))[axis];
+    }
+    imageStore(velocityTmpImage, c, vec4(result, 0.0));
+
+#elif defined(PASS_MACCORMACK_VEL)
+    // Plain semi-Lagrangian advection smears the small vortices that tear a flame into tongues.
+    float k = dt / h;
+    vec3 predicted = imageLoad(velocityTmpImage, c).xyz, current = imageLoad(velocityImage, c).xyz;
+    vec3 result;
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 p = vec3(c) + 0.5;
+        p[axis] -= 0.5;
+        vec3 departure = traceBack(p, k);
+        vec3 arrival = p + k * faceVelocity(velocity, p + 0.5 * k * faceVelocity(velocity, p));
+        float corrected = predicted[axis] + 0.5 * (current[axis] - faceVelocity(velocityTmp, arrival)[axis]);
+        // Limiter: never outside the values the prediction interpolated.
+        vec3 offset = vec3(0.5);
+        offset[axis] = 0.0;
+        ivec3 base = ivec3(floor(departure - offset));
+        float lo = 1e30, hi = -1e30;
+        for (int i = 0; i < 8; ++i) {
+            float v = imageLoad(velocityImage, clamp(base + ivec3(i & 1, (i >> 1) & 1, i >> 2), ivec3(0), n - 1))[axis];
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+        bool open = any(lessThan(departure, vec3(1.0))) || any(greaterThan(departure, vec3(n) - 1.0));
+        result[axis] = open ? predicted[axis] : clamp(corrected, lo, hi);
+    }
+    imageStore(curlImage, c, vec4(result, 0.0));
+
+#elif defined(PASS_ADVECT_SCL)
+    imageStore(scalarsHatImage, c, sampleScalars(scalars, traceBack(vec3(c) + 0.5, dt / h)));
+
+#elif defined(PASS_MACCORMACK)
+    float k = dt / h;
+    vec3 p = vec3(c) + 0.5;
+    vec3 departure = traceBack(p, k);
+    vec4 predicted = imageLoad(scalarsHatImage, c);
+    // Trace the prediction forwards again; half the round-trip error corrects it.
+    vec3 arrival = p + k * faceVelocity(velocity, p + 0.5 * k * faceVelocity(velocity, p));
+    vec4 corrected = predicted + 0.5 * (imageLoad(scalarsImage, c) - sampleScalars(scalarsHat, arrival));
+    // Limiter: never outside the values the prediction interpolated.
+    ivec3 base = ivec3(floor(departure - 0.5));
+    vec4 lo = vec4(1e30), hi = vec4(-1e30);
+    for (int i = 0; i < 8; ++i) {
+        ivec3 q = clamp(base + ivec3(i & 1, (i >> 1) & 1, i >> 2), ivec3(0), n - 1);
+        vec4 v = imageLoad(scalarsImage, q);
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+    bool open = any(lessThan(departure.xz, vec2(1.0))) || any(greaterThan(departure, vec3(n) - 1.0));
+    imageStore(scalarsTmpImage, c, open ? predicted : clamp(corrected, lo, hi));
+
+#elif defined(PASS_REACT)
+    vec4 s = max(imageLoad(scalarsTmpImage, c), vec4(0.0));
+    vec3 v = imageLoad(curlImage, c).xyz; // MACCORMACK_VEL's result
+    vec3 p = (vec3(c) + 0.5) * h; // metres in the box
+    float t = sim.time.y;
+
+    // --- burner: a disc of fuel vapour at the floor, its edge and strength broken up by noise -----
+    vec2 fromBurner = p.xz - sim.burner.xy;
+    float flicker = potential(vec3(p.xz / max(sim.burner.z, h) * 2.2, t * 2.6)).x;
+    float radius = sim.burner.z * (1.0 + 0.35 * flicker);
+    float height = max(2.0 * h, 0.22 * sim.burner.z);
+    float disc = (1.0 - smoothstep(0.55 * radius, max(radius, h), length(fromBurner))) * (1.0 - smoothstep(0.4 * height, height, p.y));
+    if (disc > 0.0) {
+        s.y = max(s.y, disc * sim.burner.w * clamp(0.75 + 0.9 * flicker, 0.0, 1.6));
+        s.x = max(s.x, disc * 0.55 * sim.combustion.x); // pilot heat: hot enough to ignite the vapour
+    }
+
+    // --- combustion: fuel above its ignition temperature burns, releasing heat and smoke ----------
+    float kelvin = sim.misc.x + s.x;
+    float ignition = smoothstep(520.0, 800.0, kelvin);
+    float burned = s.y * (1.0 - exp(-sim.combustion.y * ignition * dt));
+    s.y -= burned;
+    float rate = dt > 0.0 ? burned / dt : 0.0; // fuel per second
+    // Gas approaches the adiabatic flame temperature of the mixture it burns in.
+    float target = sim.combustion.x * clamp(0.62 + 0.5 * (s.y + burned), 0.0, 1.12);
+    s.x = mix(s.x, max(s.x, target), 1.0 - exp(-9.0 * rate * dt));
+    s.z += sim.combustion.w * burned;
+    s.w = mix(rate, s.w, exp(-dt * 18.0)); // heat release: what glows (lagged by soot burnout)
+
+    // --- cooling: radiation (T^4) and mixing -------------------------------------------------------
+    float tn = s.x / max(sim.combustion.x, 1.0);
+    s.x /= 1.0 + dt * sim.combustion.z * (0.35 + 2.6 * tn * tn * tn);
+    s.z *= exp(-sim.wind.w * dt);
+    s.xz = min(s.xz, vec2(5000.0, 40.0));
+
+    // --- forces ------------------------------------------------------------------------------------
+    // Buoyancy acts on the -y face: average of the two cells (ideal gas: g (T - T0) / T0).
+    vec4 below = c.y > 0 ? max(imageLoad(scalarsTmpImage, c - ivec3(0, 1, 0)), vec4(0.0)) : s;
+    float heat = 0.5 * (s.x + below.x);
+    // Hot gas accelerates towards a = g dT / (T0 + dT) per unit of its own mass; smoke adds weight.
+    float lift = kGravity * heat / (sim.misc.x + 0.35 * heat) - 0.06 * kGravity * 0.5 * (s.z + below.z);
+    v.y += dt * sim.flow.x * lift;
+    // Sub-grid turbulence where the gas is hot or burning.
+    float activity = clamp(s.x / max(sim.combustion.x, 1.0) * 1.6, 0.0, 1.0);
+    if (activity > 0.01 && sim.flow.w > 0.0) {
+        float size = max(0.9 * sim.burner.z, 4.0 * h);
+        vec3 noise = curlNoise(p / size - vec3(0.0, t * 1.7, 0.0)) + 0.5 * curlNoise(p / size * 2.3 - vec3(0.0, t * 3.1, 7.0));
+        v += dt * sim.flow.w * activity * 5.0 * noise;
+    }
+    // Wind: the open air relaxes towards it.
+    v.xz += (sim.wind.xz - v.xz) * (1.0 - exp(-dt * 1.2)) * (dot(sim.wind.xz, sim.wind.xz) > 1e-6 ? 1.0 : 0.0);
+
+    float speed = length(v);
+    if (!(speed < kMaxSpeed)) v = speed > 0.0 && !isinf(speed) ? v * (kMaxSpeed / speed) : vec3(0.0);
+    if (any(isnan(s)) || any(isinf(s))) s = vec4(0.0);
+    imageStore(scalarsImage, c, s);
+    imageStore(velocityImage, c, vec4(v, 0.0));
+
+#elif defined(PASS_CURL)
+    vec3 p = vec3(c) + 0.5;
+    vec3 dx = faceVelocity(velocity, p + vec3(1, 0, 0)) - faceVelocity(velocity, p - vec3(1, 0, 0));
+    vec3 dy = faceVelocity(velocity, p + vec3(0, 1, 0)) - faceVelocity(velocity, p - vec3(0, 1, 0));
+    vec3 dz = faceVelocity(velocity, p + vec3(0, 0, 1)) - faceVelocity(velocity, p - vec3(0, 0, 1));
+    vec3 w = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) / (2.0 * h);
+    imageStore(curlImage, c, vec4(w, length(w)));
+
+#elif defined(PASS_CONFINE)
+    vec3 g = vec3(0.0);
+    for (int axis = 0; axis < 3; ++axis) {
+        ivec3 o = ivec3(0);
+        o[axis] = 1;
+        g[axis] = imageLoad(curlImage, min(c + o, n - 1)).w - imageLoad(curlImage, max(c - o, ivec3(0))).w;
+    }
+    vec3 v = imageLoad(velocityImage, c).xyz;
+    float len = length(g);
+    vec3 w = imageLoad(curlImage, c).xyz;
+    if (len > 1e-4) v += clamp(dt * sim.flow.z * h * cross(g / len, w), vec3(-1.0), vec3(1.0));
+    imageStore(velocityImage, c, vec4(v, 0.0));
+
+#elif defined(PASS_DIVERGENCE)
+    uint bits = solidFaces(c);
+    vec3 lo = imageLoad(velocityImage, c).xyz;
+    if ((bits & 1u) != 0u) lo.x = 0.0;
+    if ((bits & 2u) != 0u) lo.y = 0.0;
+    if ((bits & 4u) != 0u) lo.z = 0.0;
+    vec3 hi = lo; // open side: what enters the last cell leaves it
+    for (int axis = 0; axis < 3; ++axis) {
+        ivec3 o = ivec3(0);
+        o[axis] = 1;
+        if (inside(c + o)) hi[axis] = (solidFaces(c + o) & (1u << axis)) != 0u ? 0.0 : imageLoad(velocityImage, c + o)[axis];
+    }
+    float divergence = (hi.x - lo.x + hi.y - lo.y + hi.z - lo.z) / h;
+    // Burning gas expands.
+    divergence -= sim.flow.y * min(imageLoad(scalarsImage, c).w, 8.0);
+    imageStore(divergenceImage, c, vec4(divergence));
+
+#elif defined(PASS_PRESSURE)
+    // Every invocation is a cell of the sweep's colour (the dispatch is half as wide as the grid).
+    c.x = 2 * c.x + ((c.y + c.z + int(push.parity)) & 1);
+    if (c.x >= n.x) return;
+    uint bits = imageLoad(solidImage, c).r;
+    float sum = 0.0, count = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        ivec3 o = ivec3(0);
+        o[axis] = 1;
+        if ((bits & (1u << axis)) == 0u) {
+            count += 1.0;
+            if (inside(c - o)) sum += imageLoad(pressureImage, c - o).r; // open boundary: p = 0
+        }
+        if ((bits & (8u << axis)) == 0u) {
+            count += 1.0;
+            if (inside(c + o)) sum += imageLoad(pressureImage, c + o).r;
+        }
+    }
+    float p = imageLoad(pressureImage, c).r;
+    float next = count > 0.0 ? (sum - h * h * imageLoad(divergenceImage, c).r) / count : 0.0;
+    p = mix(p, next, sim.misc.y);
+    imageStore(pressureImage, c, vec4(isnan(p) || isinf(p) ? 0.0 : p));
+
+#elif defined(PASS_PROJECT)
+    uint bits = solidFaces(c);
+    float p = imageLoad(pressureImage, c).r;
+    vec3 v = imageLoad(velocityImage, c).xyz;
+    for (int axis = 0; axis < 3; ++axis) {
+        ivec3 o = ivec3(0);
+        o[axis] = 1;
+        if ((bits & (1u << axis)) != 0u) v[axis] = 0.0;
+        else v[axis] -= (p - (inside(c - o) ? imageLoad(pressureImage, c - o).r : 0.0)) / h;
+    }
+    imageStore(velocityImage, c, vec4(v, 0.0));
+#endif
+}

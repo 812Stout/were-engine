@@ -11,6 +11,9 @@
 //     Denoise ...     Denoiser (denoiser.h): temporal reprojection, variance, a-trous, composite, TAA.
 //                     The camera may move: history follows it by reprojection. Lighting, scene and
 //                     path tracing setting changes discard the history.
+//   ray reconstruction (reconstruction with the DLSS-RR backend, where available)
+//     Ray Dispatch    radiance + DLSS-RR guide buffers, Halton jitter (ray_reconstruction.h)
+//     DLSS Ray Reconstruction   denoise + anti-alias into the HDR target
 //
 // The pipeline shares the rasterizer's descriptor sets (frame data incl. the TLAS, materials
 // and textures, geometry and light sampling tables) and adds one set with its own images. The
@@ -20,6 +23,7 @@
 
 #include "renderer/denoiser.h"
 #include "renderer/gpu_resources.h"
+#include "renderer/ray_reconstruction.h"
 #include "renderer/render_settings.h"
 #include "renderer/rt_compile_guard.h"
 
@@ -48,6 +52,8 @@ public:
         VkDescriptorSet geometrySet = VK_NULL_HANDLE; // set 2
         VkDescriptorSet weatherSet = VK_NULL_HANDLE;  // set 4 (always bound: the shaders reference it)
         bool weather = false;                         // PT_FLAG_WEATHER: procedural sky, cloud shadows, wet surfaces
+        VkDescriptorSet fireSet = VK_NULL_HANDLE;     // set 5 (always bound)
+        bool fire = false;                            // fires to render: selects the FIRE shader variant
         PathTracerSettings settings;
         DebugView debugView = DebugView::Lit;
         bool showSky = true;
@@ -69,12 +75,22 @@ public:
 
     void init(VulkanContext& context, const std::filesystem::path& shaderDirectory, VkDescriptorSetLayout frameSetLayout,
               VkDescriptorSetLayout sceneSetLayout, VkDescriptorSetLayout geometrySetLayout,
-              VkDescriptorSetLayout weatherSetLayout, const RtGuardOptions& guard = {});
+              VkDescriptorSetLayout weatherSetLayout, VkDescriptorSetLayout fireSetLayout, const RtGuardOptions& guard = {});
     // Shader execution reordering compiled into the ray generation shaders (off when unsupported,
     // turned off with --no-ser, or when the driver failed to compile the SER pipeline: rt_compile_guard.h).
     bool shaderExecutionReordering() const { return m_ser; }
     // Why the path tracer runs without SER or is unavailable (empty when nothing was turned off).
     const std::string& compatNote() const { return m_compatNote; }
+    // DLSS Ray Reconstruction state (unavailable: the custom denoiser is used instead).
+    bool rayReconstructionAvailable() const { return m_rr.available(); }
+    const std::string& rayReconstructionStatus() const { return m_rr.status(); }
+    // Whether the last reconstruction frame used DLSS-RR.
+    bool rayReconstructionActive() const { return m_rrActive; }
+    uint64_t rayReconstructionBytes() const { return m_rr.memoryBytes(); }
+    // Resolution the rays were traced at last frame (below the output resolution when DLSS-RR upscales).
+    VkExtent2D renderExtent() const { return m_renderExtent; }
+    // Which backend reconstruction uses with these settings and this view.
+    bool usesRayReconstruction(const PathTracerSettings& settings, DebugView view) const;
     void shutdown();
     bool available() const { return m_variants[kVariantDefault].pipeline != VK_NULL_HANDLE; }
 
@@ -84,6 +100,10 @@ public:
 
     // Restarts the accumulation / discards the reconstruction history with the next frame.
     void reset(const char* reason);
+    // After a RayReconstructionError: waits for the device, disables DLSS-RR for the session,
+    // frees its feature and guide images and restarts the history on the custom denoiser. The
+    // caller has already reset (not submitted) the command buffer that was being recorded.
+    void disableRayReconstruction(const std::string& reason);
 
     // Records this frame's ray dispatch and accumulation or reconstruction. Leaves the HDR target
     // in SHADER_READ_ONLY_OPTIMAL holding the image. Returns the samples per pixel traced (0 once
@@ -115,8 +135,8 @@ private:
     // A SER variant failed to compile mid-session (Vulkan error): recreate the path tracer without SER.
     void fallBackWithoutSer(const std::string& reason);
     void destroyImages();
-    enum class ImageMode { Reference, Custom };
-    void ensureImages(VkCommandBuffer cmd, ImageMode mode);
+    enum class ImageMode { Reference, Custom, RayReconstruction };
+    void ensureImages(VkCommandBuffer cmd, ImageMode mode, uint32_t rrPreset, float rrRenderScale);
     void writeImageSets();
 
     VulkanContext* m_context = nullptr;
@@ -124,6 +144,7 @@ private:
 
     VkDescriptorSetLayout m_imageSetLayout = VK_NULL_HANDLE; // set 3 of the RT pipeline, set 0 of the compute pass
     VkDescriptorSetLayout m_weatherSetLayout = VK_NULL_HANDLE; // set 4 (not owned: WeatherRenderer)
+    VkDescriptorSetLayout m_fireSetLayout = VK_NULL_HANDLE;    // set 5 (not owned: FireRenderer)
     VkDescriptorPool m_pool = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_imageSets{};            // per frame parity (current normal/depth image)
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
@@ -132,17 +153,19 @@ private:
     double m_pipelineCreateMs = 0.0;
 
     // Ray tracing pipelines by ray generation shader variant, each with its shader binding table.
-    // Index bits: 1 environment sampling, 2 transmission, 4 RIS, 16 the custom
-    // denoiser's specular signal (8 unused), 32 weather (sky cube, cloud shadows,
-    // wet surfaces, scene distances for the weather composite).
+    // Index bits: 1 environment sampling, 2 transmission, 4 RIS, 8 DLSS-RR guides, 16 the custom
+    // denoiser's specular signal (8 and 16 never together), 32 weather (sky cube, cloud shadows,
+    // wet surfaces, scene distances for the weather composite), 64 volumetric fire (never with 4).
     enum : uint32_t {
         kVariantDefault = 0,
         kVariantEnvironment = 1,
         kVariantTransmission = 2,
         kVariantRis = 4,
+        kVariantRrGuides = 8,
         kVariantSpecularSplit = 16,
         kVariantWeather = 32,
-        kVariantCount = 64
+        kVariantFire = 64,
+        kVariantCount = 128
     };
     struct RtVariant {
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -158,11 +181,14 @@ private:
     Image m_sampleImage;        // this frame's samples (RGBA32F: radiance or demodulated illumination, rays per path)
     Image m_accumulationImage;  // reference running mean (RGBA32F)
     Image m_hdrTarget;          // not owned: handle + view of the renderer's HDR image
-    VkExtent2D m_extent{};
+    VkExtent2D m_extent{};       // output (HDR target) resolution
+    VkExtent2D m_renderExtent{}; // ray dispatch resolution: m_extent, or lower with DLSS-RR upscaling
     Denoiser m_denoiser;
+    RayReconstruction m_rr;
     RtCompileGuard m_guard;     // crash protection of ray tracing pipeline compiles
     bool m_ser = false;
     std::string m_compatNote;
+    bool m_rrActive = false;
 
     uint32_t m_samples = 0;
     uint32_t m_seed = 0;

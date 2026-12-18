@@ -1,0 +1,48 @@
+POLY HAVEN FOREST LIBRARY
+
+Installed location: <were>\assets\polyhaven_forest
+72 model sets, each with original Blender source and glTF 2.0 exports.
+18 tileable 4K ground/bark PBR materials. Six 4K HDR environments.
+Total: 14.95 GB, 865 downloaded files.
+Every downloaded file passed its published size and MD5 checksum.
+All glTF external image/buffer references resolve locally, and bufferView ranges fit their buffers.
+
+FILES
+01_Trees_and_Saplings: 11 sets of mature trees, small trees and saplings.
+02_Undergrowth: 23 sets of ferns, grasses, moss, shrubs, weeds and flowers.
+03_Deadwood_and_Roots: 10 sets of trunks, stumps, branches, roots and bark debris.
+04_Rocks_and_Cliffs: 28 sets of mossy rocks, boulders, stones, rock faces and cliffs.
+05_Ground_and_Bark_Materials: 18 material sets.
+06_HDRI_Lighting: six .hdr environment maps.
+
+IMPORT INTO YOUR ENGINE
+Import the .gltf inside each model's gltf subfolder. Keep its .bin and textures together.
+Example from the renderer project directory:
+build\release\bin\sponza_renderer.exe --scene assets\polyhaven_forest\01_Trees_and_Saplings\pine_tree_01\gltf\pine_tree_01_4k.gltf --environment assets\polyhaven_forest\06_HDRI_Lighting\forest_slope_4k.hdr
+This is an example single-asset load command, not an assembled forest scene; it has not been run.
+
+GLTF/PBR DETAILS
+The glTF exports link external textures and use metallic-roughness PBR.
+Base color is sRGB; normals and packed data maps are linear.
+For glTF ARM textures: R=ambient occlusion, G=roughness, B=metallic.
+The supplied nor_gl maps use OpenGL/glTF tangent-space normal conventions; Vulkan itself does not require a normal-map green-channel flip. Match your shader's convention.
+Respect material alphaMode, alphaCutoff and doubleSided on foliage.
+Several files declare KHR_texture_transform. Your scene_loader.cpp currently warns that required extensions are unsupported and does not apply that transform in the inspected material import path. Check verification_report.json for each asset's transforms before integration.
+Blender originals are retained for source editing, Geometry Nodes and any source LODs or variants; glTF exports can contain only LOD0. Multiple named tree variants may share one export.
+Triangle counts cover all meshes in each export, not a single selected tree variant.
+These are source assets. Loading all high-detail meshes into one scene requires an appropriate LOD, instancing, culling and texture-memory strategy.
+
+BUILDING A COHERENT FOREST
+Use pine/fir trees and saplings, fern_02, moss_01, grass_medium_01, deadwood, roots and rock_moss_set_01/02 as a woodland core.
+Mix young and mature trees, clustered understory, gaps in the canopy and exposed roots around a consistent ground material palette.
+Island trees, jacaranda, some shrubs/flowers and coastal rocks are alternate palette options. Pick plants appropriate to your intended climate rather than mixing every asset into one biome.
+The ground materials include albedo, OpenGL normal, roughness, displacement and AO wherever published. Apply them to your terrain mesh; they are not terrain geometry.
+Try forest_slope/forest_grove for woodland lighting, misty_pines for misty light, autumn_forest_04 for autumn, mossy_forest for an alternate forest environment, and kloofendal_48d_partly_cloudy for open-sky lighting.
+
+CATALOG AND PROVENANCE
+asset_catalog.csv: searchable inventory, glTF paths, triangle counts and source pages.
+manifest.json: all download URLs, local paths, sizes and published MD5 checksums.
+verification_report.json: verification results, mesh statistics and glTF compatibility details.
+All assets are from Poly Haven: https://polyhaven.com
+Asset license: CC0, including commercial use; attribution is optional. https://polyhaven.com/license
+Powered by Poly Haven. Downloaded through its public API with an identifying user-agent.

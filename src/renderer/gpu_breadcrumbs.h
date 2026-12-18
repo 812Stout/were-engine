@@ -2,7 +2,7 @@
 //
 // Every GPU hang so far (2026-11-14 .. 2026-11-16, Sponza and Bistro, driver 610.88 and 621.24) ended
 // with "The driver returned no checkpoints": VK_NV_device_diagnostic_checkpoints gave nothing back after
-// the Windows timeout reset, so no log could say whether the path tracer, the denoiser, the weather passes or
+// the Windows timeout reset, so no log could say whether the path tracer, DLSS, the weather passes or
 // something else had stopped. Breadcrumbs do not depend on the driver after the fact: each profiler zone
 // (GpuZone) makes the GPU write the frame's sequence number into host-visible memory when it reaches the
 // zone (top of pipe) and again when all of the zone's work has completed (bottom of pipe), with

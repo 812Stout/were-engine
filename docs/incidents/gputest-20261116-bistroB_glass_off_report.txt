@@ -1,0 +1,14 @@
+GPU test report: bistroB_glass_off
+[20:47:18] Command: "<were>\build\release\bin\sponza_renderer.exe" --scene <projects>\Bistro_v5_2\BistroExterior.fbx --render-mode pt --denoiser dlss-rr --vsync 1 --validation --glass off --look-at 10.83 2.46 9.49 12.05 2.25 6.76 --settings "<temp>\gputest\test_settings.ini"
+[20:47:18] Started PID 6532, planned duration 600 s
+[20:47:22] BREADCRUMBS: [    2.218] [INFO ] [gpu     ] [main] GPU breadcrumbs enabled: every pass marks its start and completion in host memory (192 zones per frame, 2 frames); a GPU hang report names the pass the GPU stopped in
+[20:47:22] Compile guard: [    2.242] [ERROR] [rt      ] [main] shader execution reordering is off on driver 621.24: compiling the SER path tracing pipeline was recorded as 'crashed' on 2026-11-16_18:10:43 (check process exit code 0xc0000005, reported 'compiling pathtrace_ser.rgen.spv'; its log: <were>\build\release\bin\sponza_renderer.rt-probe.log). Start with --rt-compat-reset to check again (for example after a driver update).  (rt_compile_guard.cpp:356)
+[20:56:49] Screen captured: <temp>\gputest\bistroB_glass_off_screen.png
+[20:57:19] Planned duration reached; closing the window normally
+[20:57:19] Engine exit code 0 after 601 s
+[20:57:19] TRAIL samples: 295; frame avg 0.0-26.1 ms; GPU 0.0-29.0 ms; worst submit-to-present 127 ms
+[20:57:19] Compile guard findings: 1
+[20:57:19] Warnings: 1
+  [    6.621] [WARN ] [scene   ] [main] --glass off: no transmission inferred from material names (glass, bottles and liquids stay opaque, as authored)  (fbx_loader.cpp:446)
+[20:57:19] Windows System errors / display events since start: 0; WER GPU or engine reports: 0
+[20:57:19] RESULT: completed the planned duration with no abnormal signs

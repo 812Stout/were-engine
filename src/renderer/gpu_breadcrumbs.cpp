@@ -195,17 +195,17 @@ int runBreadcrumbTest() {
     std::printf("GPU breadcrumb test (CPU only)\n");
     check(describeBreadcrumbs({}).empty(), "no frames: empty report");
 
-    BreadcrumbFrame complete{100, 101, {zone("Frame", 0, 101, 101), zone("Path Tracing", 1, 101, 101), zone("Denoise Composite", 1, 101, 101)}};
+    BreadcrumbFrame complete{100, 101, {zone("Frame", 0, 101, 101), zone("Path Tracing", 1, 101, 101), zone("DLSS Ray Reconstruction", 1, 101, 101)}};
     std::string r = describeBreadcrumbs({complete});
     check(r.find("all 3 GPU passes completed") != std::string::npos && r.find("STOPPED") == std::string::npos, "a finished frame: completed");
 
     // The shape of a hang inside the path tracer's ray dispatch (frame 77253, sequence 77254).
     BreadcrumbFrame hung{77253, 77254,
                          {zone("Weather Prepare", 0, 77254, 77254), zone("Path Tracing", 0, 77254, 0), zone("Ray Dispatch", 1, 77254, 0),
-                          zone("Denoise Composite", 0, 0, 0), zone("Weather Composite", 0, 0, 0)}};
+                          zone("DLSS Ray Reconstruction", 0, 0, 0), zone("Weather Composite", 0, 0, 0)}};
     r = describeBreadcrumbs({hung});
     check(r.find("GPU STOPPED IN 'Path Tracing' > 'Ray Dispatch'") != std::string::npos, "hung frame: names the stuck pass with its parent (" + r + ")");
-    check(r.find("completed: 1 of 5") != std::string::npos && r.find("not started: Denoise Composite, Weather Composite") != std::string::npos,
+    check(r.find("completed: 1 of 5") != std::string::npos && r.find("not started: DLSS Ray Reconstruction, Weather Composite") != std::string::npos,
           "hung frame: completed count and passes not started");
 
     // Stale markers of the slot's earlier frame (sequence 77252) are not this frame's.
@@ -225,6 +225,20 @@ int runBreadcrumbTest() {
     check(r.find("GPU STOPPED IN 'Sky View' |") != std::string::npos && r.find("still running: Sky View, Cloud Shadow Map") != std::string::npos,
           "overlapping siblings: the first reached is named, both listed as running");
 
+    BreadcrumbFrame rr{8, 9, {zone("Ray Dispatch", 1, 9, 9), zone("DLSS Ray Reconstruction", 1, 9, 0),
+        zone("RR Input Transitions", 2, 9, 9), zone("RR NGX Commands", 2, 9, 0), zone("RR Output Transition", 2, 0, 0)}};
+    r = describeBreadcrumbs({rr});
+    check(r.find("completed passes: Ray Dispatch, RR Input Transitions") != std::string::npos,
+          "NGX region report preserves exact completed pre-NGX boundaries");
+    rr.zones[2].end = 0;
+    rr.zones[3].begin = 0;
+    r = describeBreadcrumbs({rr});
+    check(r.find("not started: RR NGX Commands, RR Output Transition") != std::string::npos,
+          "pre-NGX transition stall distinguished from NGX commands");
+    rr.zones[2].end = rr.zones[3].begin = rr.zones[3].end = rr.zones[4].begin = 9;
+    r = describeBreadcrumbs({rr});
+    check(r.find("completed passes: Ray Dispatch, RR Input Transitions, RR NGX Commands") != std::string::npos,
+          "post-NGX transition stall retains NGX completion evidence");
     std::printf("GPU breadcrumb test: %d of %d checks passed\n", g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;
 }

@@ -14,6 +14,8 @@ the engine is still a work in progress. i'm only using sponza and the nvidia bis
 - volumetric weather and clouds
 - physically based sun, moon and night sky
 - spatial audio
+- volumetric fire and lighting
+- hybrid renderer (in development)
 - vulkan 1.3 rendering
 
 ray tracing requires compatible hardware. the regular rasterizer can still be used without it
@@ -24,7 +26,11 @@ you need windows, visual studio 2022 or newer, the c++ desktop development workl
 
 run `build.bat release` to build the project
 
-scene assets are not included. you'll need to download the sponza and bistro scenes separately and put them next to the executable
+scene assets are not included. you'll need to download the sponza and bistro scenes separately and put them in `assets/scenes`. without them it starts in a small fire demo
+
+vcpkg can be in this folder or anywhere `VCPKG_ROOT` points
+
+the full technical guide is in `docs/ENGINE_GUIDE.md`
 
 ## bugs and issues
 

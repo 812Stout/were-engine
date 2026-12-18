@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Screen-space reflections, Hi-Z traced (full resolution). One reflection ray per pixel below the
+// roughness cutoff, its direction importance-sampled from the GGX distribution of visible normals
+// (Heitz 2018), mirror direction for near-smooth surfaces. The ray walks the min-depth pyramid:
+// it climbs to coarser levels while it passes above every surface of a cell and descends where it
+// may intersect (stackless traversal as in AMD FidelityFX SSSR). Level L is addressed with
+// hizTexel() semantics (virtual cell size 2^L pixels), so the traversal stays conservative on
+// the pyramid's odd sizes.
+//
+// Output: rgb = reflected radiance x confidence (pre-exposed, from last frame's lit image at the hit),
+//         a = confidence: hit accepted (within 'thickness' of the depth surface, front face, not
+//         sky, on screen with an edge fade) x roughness fade. 0 = the resolve uses the environment.
+
+#include "ssl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = SSL_SET, binding = 23, rgba16f) uniform writeonly image2D outReflection;
+
+const float PI = 3.14159265359;
+
+vec3 sampleGgxVndf(vec3 Ve, float alpha, vec2 u) {
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = lensq > 0.0 ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(u.x);
+    float phi = 2.0 * PI * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+// Hierarchical min-Z traversal in (uv, device depth) space. Returns true when the ray reached a
+// possible intersection at the finest level within maxIterations.
+bool hizMarch(vec3 origin, vec3 dir, int maxIterations, out vec3 hit) {
+    const vec2 screenSize = ssl.screen.xy;
+    const int levels = int(ssl.frameInfo.w);
+    vec3 invDir = vec3(dir.x != 0.0 ? 1.0 / dir.x : 1e30, dir.y != 0.0 ? 1.0 / dir.y : 1e30,
+                       dir.z != 0.0 ? 1.0 / dir.z : 1e30);
+    vec2 uvOffset = 0.005 / screenSize;
+    uvOffset = vec2(dir.x < 0.0 ? -uvOffset.x : uvOffset.x, dir.y < 0.0 ? -uvOffset.y : uvOffset.y);
+    vec2 floorOffset = vec2(dir.x < 0.0 ? 0.0 : 1.0, dir.y < 0.0 ? 0.0 : 1.0);
+
+    int mip = 0;
+    // Step to the edge of the starting pixel first (no self-intersection).
+    vec2 cellRes = screenSize;
+    vec2 plane = (floor(cellRes * origin.xy) + floorOffset) / cellRes + uvOffset;
+    vec2 t2 = (plane - origin.xy) * invDir.xy;
+    float t = min(t2.x, t2.y);
+    vec3 pos = origin + t * dir;
+
+    int i = 0;
+    while (i < maxIterations && mip >= 0) {
+        if (any(lessThan(pos.xy, vec2(0.0))) || any(greaterThanEqual(pos.xy, vec2(1.0))) || pos.z <= 0.0) break;
+        cellRes = screenSize * exp2(-float(mip));
+        vec2 cell = cellRes * pos.xy;
+        ivec2 levelSize = textureSize(sslHiZ, mip);
+        float surfaceZ = texelFetch(sslHiZ, min(ivec2(cell), levelSize - 1), mip).r;
+        plane = (floor(cell) + floorOffset) / cellRes + uvOffset;
+        vec3 tb = (vec3(plane, surfaceZ) - origin) * invDir;
+        tb.z = dir.z > 0.0 ? tb.z : 1e30;
+        float tMin = min(min(tb.x, tb.y), tb.z);
+        bool above = surfaceZ > pos.z;
+        bool skipped = above && tMin != tb.z;
+        t = above ? tMin : t;
+        pos = origin + t * dir;
+        mip += skipped ? 1 : -1;
+        mip = min(mip, levels - 1);
+        ++i;
+    }
+    hit = pos;
+    return mip < 0;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(ssl.screen.xy)))) return;
+    vec2 uv = (vec2(p) + 0.5) * ssl.screen.zw;
+    float depth = texelFetch(sslDepth, p, 0).r;
+    vec4 g = texelFetch(sslNormal, p, 0);
+    float roughness = g.z;
+    float cutoff = ssl.ssrParams.x;
+    if ((ssl.frameInfo.y & SSL_FLAG_SSR) == 0u || depth >= 1.0 || roughness >= cutoff || !sslHistory()) {
+        imageStore(outReflection, p, vec4(0.0));
+        return;
+    }
+    vec3 P = viewPositionAt(uv, depth);
+    vec3 V = normalize(-P);
+    vec3 N = normalize(mat3(ssl.view) * decodeOctahedral(g.xy));
+
+    // Reflection direction: GGX VNDF sample (tail truncated a little: fewer grazing outliers),
+    // the mirror direction below roughness 0.05.
+    vec3 R;
+    if (roughness < 0.05) {
+        R = reflect(-V, N);
+    } else {
+        vec3 T = normalize(abs(N.z) < 0.999 ? cross(N, vec3(0.0, 0.0, 1.0)) : cross(N, vec3(1.0, 0.0, 0.0)));
+        vec3 B = cross(N, T);
+        vec3 Ve = vec3(dot(V, T), dot(V, B), dot(V, N));
+        vec2 u = vec2(sslNoise(vec2(p), 2u) * 0.8, sslNoise(vec2(p), 3u));
+        vec3 He = sampleGgxVndf(Ve, roughness * roughness, u);
+        vec3 H = He.x * T + He.y * B + He.z * N;
+        R = reflect(-V, H);
+    }
+    if (dot(R, N) <= 0.0) {
+        imageStore(outReflection, p, vec4(0.0));
+        return;
+    }
+    // Screen-space ray: towards a point along R, kept in front of the near plane.
+    float near = linearDepth(0.0);
+    float len = -P.z;
+    if (R.z > 0.0) len = min(len, 0.95 * (-P.z - near) / R.z);
+    vec3 origin = vec3(uv, depth);
+    vec3 dir = projectView(P + R * len) - origin;
+
+    vec3 hit;
+    float confidence = 0.0;
+    vec3 radiance = vec3(0.0);
+    if (hizMarch(origin, dir, int(ssl.ssrParams.z), hit)) {
+        ivec2 hp = ivec2(hit.xy * ssl.screen.xy);
+        float surfaceZ = texelFetch(sslDepth, hp, 0).r;
+        if (surfaceZ < 1.0) {
+            vec3 hitView = viewPositionAt(hit.xy, hit.z);
+            vec3 surfView = viewPositionAt(hit.xy, surfaceZ);
+            float dist = length(hitView - surfView);
+            confidence = 1.0 - smoothstep(0.0, ssl.ssrParams.y, dist);
+            confidence *= confidence;
+            // The hit surface must face the ray.
+            vec3 hitN = mat3(ssl.view) * decodeOctahedral(texelFetch(sslNormal, hp, 0).xy);
+            if (dot(hitN, R) > 0.0) confidence = 0.0;
+            // Fade towards the screen edges (where the next pixel's ray would leave the image).
+            vec2 border = smoothstep(vec2(0.0), vec2(0.05), hit.xy) * (1.0 - smoothstep(vec2(0.95), vec2(1.0), hit.xy));
+            confidence *= border.x * border.y;
+            if (confidence > 0.0 && !previousRadiance((vec2(hp) + 0.5) * ssl.screen.zw, radiance)) confidence = 0.0;
+            float lum = sslLuminance(radiance);
+            if (lum > 64.0) radiance *= 64.0 / lum; // fireflies
+        }
+    }
+    confidence *= 1.0 - smoothstep(0.75 * cutoff, cutoff, roughness);
+    imageStore(outReflection, p, vec4(radiance * confidence, confidence));
+}
