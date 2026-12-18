@@ -1,7 +1,7 @@
 # Third-party notices
 
 Were Engine's own source code is licensed under the GNU General Public License v3.0
-(see `LICENSE`). The components
+(see `LICENSE`), with an additional permission for NVIDIA DLSS (`LICENSE-EXCEPTION.md`). The components
 below keep their own licences.
 
 ## Code included in this repository

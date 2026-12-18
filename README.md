@@ -50,6 +50,6 @@ the engine will still run but certain sounds or features may be missing
 
 ## license
 
-this project is licensed under the gpl v3
+this project is licensed under the gpl v3, with an exception that allows combining it with nvidia dlss (see `LICENSE-EXCEPTION.md`)
 
 third party assets and libraries have their own licenses. check the third party notices before using them&#x20;
